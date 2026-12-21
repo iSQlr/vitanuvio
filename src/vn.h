@@ -41,7 +41,7 @@ typedef struct {
     char **q_ids, **q_labels, **q_titles;   /* following episodes */
     int nq;
     int tonight;
-    int fast_resume, direct_provider, live_tv, channel_ring;
+    int fast_resume, direct_provider;
     int release_year;
     uint64_t recovery_ms, sleep_until;
 } PlayCtx;
@@ -82,13 +82,6 @@ const AsImage *img_get(const char *url, int max_side);   /* NULL until loaded */
 const AsImage *img_circle(const char *url, int diameter, float *fade);   /* cropped to a disc */
 int img_state(const char *url, int max_side);      /* 1 ready, 0 loading, -1 failed/none */
 void img_playback(int active);
-void vn_resume_channel(int sports);
-void vn_channel_result(const char *name, int success, int struggling);
-void vn_channel_favourite(const char *name);
-int vn_channel_delay(const char *name);
-void vn_channel_set_delay(const char *name, int delay);
-int vn_channel_saved(const char *name);
-int vn_channel_limit(const char *name);
 void img_clear(void);                              /* free every texture (before playback) */
 /* Art for a cover: image if ready, else Astro's placeholder for the title. */
 AsArt vn_art(const char *url, int max_side, const char *title, const char *meta);
@@ -155,20 +148,13 @@ VnScreen *scr_player_create(const StreamList *streams, int index, const PlayCtx 
 void vn_back_title(AsRect bar, const char *title, const char *meta); /* "○ title · meta" top bar */
 void vn_status(float right, float cy);   /* clock + battery % + battery icon */
 
-#define VN_VERSION "1.0.4"
+#define VN_VERSION "1.0.5"
 #define VN_AUTHOR "iSQlr"
 #define VN_REPO_URL "https://github.com/iSQlr/vitanuvio"
 #define VN_DONATE_URL "https://ko-fi.com/isqlr"
 
 /* Scrollable list of rows in area. Returns the row chosen this frame (✕ or tap), else -1.
  * *cycle (may be NULL) gets -1 / +1 when Left / Right is pressed on the focused row. */
-typedef struct VnLive VnLive;
-void vn_cricfy_tab(VnLive **slot, bool input);
-void vn_live_tab(VnLive **live, VnScreen *owner, bool input);
-int vn_live_direct(const VnLive *live);
-int vn_live_modal(const VnLive *live);
-void vn_live_leave(VnLive *live);
-void vn_live_free(VnLive *live);
 int vn_list(AsId id, AsRect area, const AsRowSpec *rows, int n, AsList *l, bool input, int *cycle);
 
 /* A centred picker sheet: title + options; draw it last each frame. */

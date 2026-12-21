@@ -102,8 +102,7 @@ typedef struct {
     AsType sub_type;
     /* right stick: volume (up / down) and brightness (left / right) */
     float stick_t;
-    int delay_ms;
-    int stats_visible, cinema, live_retries, live_marked, live_slow;
+    int stats_visible, cinema;
     uint64_t healthy_since;
     int hud;                 /* 1 volume, 2 brightness */
     float hud_t;
@@ -237,15 +236,12 @@ static void open_stream(Player *p, const Stream *st, uint64_t resume_ms) {
     if (!p->ctx.direct_provider) vn_recovery_save(&p->ctx, st->addon_name, p->checkpoint, 0);
     int height = st->fixed_height < 0 ? st->fixed_height :
         p->quality_limit ? p->quality_limit : st->fixed_height;
-    if (p->ctx.live_tv && p->quality_limit) height = -p->quality_limit;
-    if (p->ctx.channel_ring && !height) height = -vn_channel_limit(st->name);
     if (vn_setting_on("player.saver", 0) && (!height || height > 360 || height < -360))
         height = -360;
     if (height)
         pl_open_limited(st->url, st->hdr_names, st->hdr_values, st->nhdr, resume_ms, height);
     else pl_open(st->url, st->hdr_names, st->hdr_values, st->nhdr, resume_ms);
-    p->delay_ms = p->ctx.channel_ring ? vn_channel_delay(st->name) : 0;
-    pl_audio_delay(p->delay_ms);
+    pl_audio_delay(0);
     record_recovery(p, st, 0);
 }
 
@@ -432,17 +428,9 @@ static void switch_stream(Player *p, int i) {
     p->seek_target = -1;
     p->ended_handled = 0;
     const Stream *st = &p->streams[i];
-    if (p->ctx.channel_ring) {
-        char *title = xstrdup(st->name);
-        if (title) { free(p->ctx.name); p->ctx.name = title; }
-        pos = p->known_duration = 0;
-        p->live_retries = p->live_marked = p->live_slow = p->buffering_events = 0;
-        p->audio_applied = p->startup_fallback = 0;
-        p->zone = Z_BUTTONS;
-    }
     open_stream(p, st, pos);
     char msg[160];
-    snprintf(msg, sizeof msg, "Switching to %s", p->ctx.channel_ring ? st->name : st->addon_name ? st->addon_name : "another stream");
+    snprintf(msg, sizeof msg, "Switching to %s", st->addon_name ? st->addon_name : "another stream");
     vn_toast(msg);
 }
 
@@ -891,16 +879,6 @@ static int build_items(Player *p, int panel, char *title, size_t tn, char *sub, 
         int na = pl_audio_count();
         if (na <= 1) snprintf(sub, sn, "This video has one audio track");
         else snprintf(sub, sn, "%d tracks", na);
-        if (p->ctx.channel_ring) {
-            snprintf(sub, sn, "Audio delay %+.0f ms · saved for this channel", (double)p->delay_ms);
-            const char *labels[] = { "Speech comes first · delay sound 50 ms",
-                                     "Lips move first · advance sound 50 ms", "Reset to 0 ms" };
-            for (int i = 0; i < 3; ++i) {
-                PItem *it = &g_items[n++];
-                *it = (PItem){ .value = -1-i, .badge = -1 };
-                snprintf(it->label, sizeof it->label, "%s", labels[i]);
-            }
-        }
         for (int i = 0; i < na && n < PANEL_MAX; i++) {
             PItem *it = &g_items[n++];
             memset(it, 0, sizeof *it);
@@ -951,7 +929,7 @@ static int build_items(Player *p, int panel, char *title, size_t tn, char *sub, 
     }
     case P_TOOLS: {
         snprintf(title, tn, "Playback tools");
-        const char *actions[] = { "Catch me up", "Stop after this", "Save bookmark", "Clear bookmarks", "Resume progress tracking", "Download next episode", "Download next on Wi-Fi", "Export playback report", "Subtitle timing", "Sleep timer", "Intro and credits markers", "Continue on TV", "Cinema mode", "Data saver · up to 360p on next open", "Favourite channel" };
+        const char *actions[] = { "Catch me up", "Stop after this", "Save bookmark", "Clear bookmarks", "Resume progress tracking", "Download next episode", "Download next on Wi-Fi", "Export playback report", "Subtitle timing", "Sleep timer", "Intro and credits markers", "Continue on TV", "Cinema mode", "Data saver · up to 360p on next open" };
         for (int i = 0; i < (int)AS_LEN(actions); i++) {
             PItem *it = &g_items[n++];
             *it = (PItem){ .value = i, .badge = -1 };
@@ -966,10 +944,6 @@ static int build_items(Player *p, int panel, char *title, size_t tn, char *sub, 
             if (i == 11) it->disabled = !account_signed_in() || !net_is_connected() || !p->ctx.video_id || p->checkpoint < 5000;
             if (i == 12) it->selected = p->cinema;
             if (i == 13) it->selected = vn_setting_on("player.saver", 0);
-            if (i == 14) {
-                it->disabled = !p->ctx.channel_ring;
-                it->selected = p->ctx.channel_ring && vn_channel_saved(p->ctx.name);
-            }
             if (i == 6) it->selected = vn_setting_on("player.wifi_next_download", 0);
         }
         for (int i = 0; i < p->nbookmarks; i++) {
@@ -1058,13 +1032,6 @@ static void choose(Player *p, const PItem *it) {
         break;
     }
     case P_AUDIO: {
-        if (it->value < 0 && p->ctx.channel_ring) {
-            int delay = it->value == -3 ? 0 : p->delay_ms + (it->value == -1 ? 50 : -50);
-            p->delay_ms = AS_CLAMP(delay, -500, 500);
-            pl_audio_delay(p->delay_ms);
-            vn_channel_set_delay(cur_stream(p)->name, p->delay_ms);
-            return;
-        }
         const char *lang = pl_audio_language(it->value);
         free(p->audio_lang);
         p->audio_lang = series_language(p, "audio-language", *lang && strcmp(lang, "und") ? lang : "");
@@ -1129,8 +1096,6 @@ static void choose(Player *p, const PItem *it) {
             if (p->cinema) p->stats_visible = 0;
         } else if (it->value == 13) {
             settings_set("player.saver", vn_setting_on("player.saver", 0) ? "0" : "1");
-        } else if (it->value == 14 && p->ctx.channel_ring) {
-            vn_channel_favourite(p->ctx.name);
         } else if (it->value >= 15 && it->value - 15 < p->nbookmarks) {
             if (seek_by(p, (int64_t)p->bookmarks[it->value - 15] - (int64_t)shown_pos(p)))
                 p->bookmark_browsing = 1;
@@ -1263,7 +1228,7 @@ static void press(Player *p, int b) {
 static bool opt_available(Player *p, int o) {
     switch (o) {
     case O_EPISODES: return p->meta_state >= 0;
-    case O_AUDIO: return p->ctx.channel_ring || pl_audio_count() > 1;
+    case O_AUDIO: return pl_audio_count() > 1;
     case O_QUALITY: return pl_quality_count() > 1;
     case O_SOURCE: return p->nstreams > 1;
     default: return true;
@@ -1419,40 +1384,7 @@ static void player_frame(VnScreen *s) {
     int fixed_hd = quality_setting && atoi(quality_setting) >= 720;
     int adaptive_source = source && (ms_url_is_manifest(source->url) || !strcmp(p->report_format, "HLS") ||
                                     !strcmp(p->report_format, "DASH"));
-    if (p->ctx.live_tv && source) {
-        if (st == PL_ENDED && p->first_frame && p->live_retries < 2 && !p->known_duration) {
-            p->live_retries++;
-            open_stream(p, source, 0);
-            st = pl_state();
-            vn_toast("Live feed ended · reconnecting");
-        }
-        if (st == PL_PLAYING && p->first_frame && !pl_paused() && !pl_waiting() && !pl_refilling()) {
-            if (!p->healthy_since) p->healthy_since = now_ms();
-            uint64_t healthy = now_ms() - p->healthy_since;
-            if (healthy >= 60000) p->live_retries = 0;
-            if (p->ctx.channel_ring && !p->live_marked && healthy >= 5000) {
-                vn_channel_result(source->name, 1, p->live_slow);
-                settings_set(p->ctx.channel_ring == 2 ? "livetv.last_sport" : "livetv.last_channel", source->name);
-                p->live_marked = 1;
-            }
-        } else p->healthy_since = 0;
-        if (st == PL_FAILED && p->live_retries < 2 && !strstr(pl_error(), "DRM") &&
-            !strstr(pl_error(), "unsupported") && !strstr(pl_error(), "403")) {
-            p->live_retries++;
-            p->live_marked = 0;
-            if (adaptive_source && (!source->fixed_height || source->fixed_height < -480)) {
-                p->quality_limit = 480;
-                p->live_slow = 1;
-            }
-            open_stream(p, source, 0);
-            st = pl_state();
-            vn_toast("Reconnecting to live channel");
-        } else if (st == PL_FAILED && p->ctx.channel_ring && p->live_marked != -1) {
-            vn_channel_result(source->name, 0, 0);
-            p->live_marked = -1;
-        }
-    }
-    if (st == PL_FAILED && !p->ctx.live_tv && !p->first_frame && !p->startup_fallback && !p->quality_limit &&
+    if (st == PL_FAILED && !p->first_frame && !p->startup_fallback && !p->quality_limit &&
         !p->transcoded && fixed_hd && adaptive_source) {
         p->startup_fallback = 1;
         p->quality_limit = 480;
@@ -1462,7 +1394,7 @@ static void player_frame(VnScreen *s) {
     }
     int lower_hd = source && source->quality >= 720 ? lower_source(p) : -1;
     int fmovies_source = source && source->addon_name && !strcmp(source->addon_name, "Fmovies");
-    if (st == PL_FAILED && !p->ctx.live_tv && !p->first_frame && !p->startup_fallback &&
+    if (st == PL_FAILED && !p->first_frame && !p->startup_fallback &&
         (p->ctx.video_id || p->ctx.fast_resume || connection_timed_out || decoder_timed_out || lower_hd >= 0 || fmovies_source)) {
         p->startup_fallback = 1;
         p->ctx.fast_resume = 0;
@@ -1540,19 +1472,7 @@ static void player_frame(VnScreen *s) {
         vn_download_episode(&p->ctx, source ? source->addon_name : NULL, 1);
     }
 
-    if (p->ctx.live_tv && st == PL_PLAYING && !pl_paused() && p->live_retries < 2 &&
-        (p->buffering_elapsed >= 18.f || (buffering && now_ms() - p->buffering_started >= 18000))) {
-        p->live_retries++;
-        if (adaptive_source && (!source->fixed_height || source->fixed_height < -480)) {
-            p->quality_limit = 480;
-            p->live_slow = 1;
-        }
-        p->live_marked = p->was_buffering = 0;
-        open_stream(p, source, 0);
-        st = pl_state();
-        vn_toast("Live channel stalled · reconnecting");
-    }
-    if (!p->ctx.live_tv && p->buffering_elapsed >= 20.f && p->known_duration && !p->recovery_used) {
+    if (p->buffering_elapsed >= 20.f && p->known_duration && !p->recovery_used) {
         p->recovery_used = 1;
         save_progress(p, 0);
         if (!p->quality_limit && fixed_hd && adaptive_source && !p->transcoded)
@@ -1629,7 +1549,6 @@ static void player_frame(VnScreen *s) {
             st = pl_state();
         } else if (as_pressed(AS_CONFIRM) || (as_pressed(AS_SQUARE) && adaptive_retry)) {
             if (as_pressed(AS_SQUARE)) p->quality_limit = 360;
-            p->live_retries = p->live_marked = 0;
             p->recovery_used = 0;
             p->startup_fallback = 0;
             p->seek_target = -1;
@@ -1651,13 +1570,7 @@ static void player_frame(VnScreen *s) {
             if (upnext) p->upnext_dismissed = 1;
             else p->stats_visible = !p->stats_visible;
         }
-        if (p->ctx.channel_ring && p->nstreams > 1 && as_held(AS_L) != as_held(AS_R) &&
-            (as_pressed(AS_L) || as_pressed(AS_R))) {
-            switch_stream(p, (p->cur + p->nstreams + (as_pressed(AS_R) ? 1 : -1)) % p->nstreams);
-            as_theme_set(saved, as_theme_accent());
-            return;
-        }
-        int scrub = p->ctx.channel_ring ? 0 : as_held(AS_L) == as_held(AS_R) ? 0 : as_held(AS_L) ? -1 : 1;
+        int scrub = as_held(AS_L) == as_held(AS_R) ? 0 : as_held(AS_L) ? -1 : 1;
         if (as_pressed(AS_L) && as_held(AS_R)) {
             p->scrub_direction = 0;
             p->seek_target = -1;
@@ -1876,7 +1789,7 @@ static void player_frame(VnScreen *s) {
                 h[nh++] = (AsHint){ AS_BACK, 0, "Close" };
             } else if (p->zone == Z_BOOST) { h[nh++] = (AsHint){ AS_LEFT, AS_RIGHT, "Adjust" }; h[nh++] = (AsHint){ AS_BACK, 0, "Done" }; }
             else {
-                h[nh++] = (AsHint){ AS_L, AS_R, p->ctx.channel_ring ? "Channel" : "Seek" };
+                h[nh++] = (AsHint){ AS_L, AS_R, "Seek" };
                 if (!upnext) h[nh++] = (AsHint){ AS_SELECT, 0, "Stats" };
                 h[nh++] = (AsHint){ AS_SQUARE, 0, pl_paused() ? "Play" : "Pause" };
                 h[nh++] = (AsHint){ AS_TRIANGLE, 0, segment == 0 ? "Skip intro" : segment == 1 ? "Skip outro" : upnext ? "Play next" : "Audio boost" };
@@ -1988,8 +1901,7 @@ VnScreen *scr_player_create(const StreamList *list, int index, const PlayCtx *ct
     }
     for (int i = 0; i < list->count; i++) {
         stream_copy(&p->streams[i], &list->items[i]);
-        if ((list->items[i].url && !p->streams[i].url) ||
-            (ctx->channel_ring && !p->streams[i].name)) {
+        if (list->items[i].url && !p->streams[i].url) {
             p->nstreams = i + 1;
             player_destroy(&p->base);
             free(p);

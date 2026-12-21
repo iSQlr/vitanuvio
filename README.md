@@ -109,7 +109,6 @@
 - Install **StreamPlay · MovieBox** from **Settings › Add-ons** to resolve matching
   movies and TV episodes directly on the Vita. Select it in the stream picker for
   available H.264 MP4 streams up to 720p. It uses a MovieBox guest session.
-- For Live TV and CricFy, use **VitaStream**, the separate live-streaming app.
 - On **Home**, press **Select** for Quick resume of your latest unfinished movie or episode.
 - **Playback tools → Cinema mode** hides controls sooner. **Data saver** requests
   up to 360p on the next open when a matching adaptive rendition is available.
@@ -183,7 +182,7 @@ through its HD decoder (new, not yet confirmed on every Vita), in these containe
 | MP4 | AAC | Played by the system's SceAvPlayer. Seeking needs a server that supports byte ranges. |
 | HLS (`.m3u8`) | AAC, MP3 or AC-3 | VOD and live, with MPEG-TS or fragmented MP4 (fMP4) segments, and audio either in the video or in its own playlist (several languages can be switched). With Settings › Player › Stream quality on **Auto**, VitaNuvio adapts up to 720p; for streams with multiple qualities, use **Quality** in the player to choose a variant (including 1080p). AES-128 encrypted streams work. |
 | DASH (`.mpd`) | AAC or AC-3 | Live and VOD with H.264 fragmented MP4, separate audio tracks, Auto or manual quality, and seeking for VOD. Supports SegmentTemplate, SegmentList and byte-range SegmentBase. Plays one period from a multi-period manifest. |
-| MPEG-TS (`.ts`) | AAC, MP3 or AC-3 | Files over HTTP, with seeking when the server reports a length, and live IPTV channels, reconnected when the server drops them. |
+| MPEG-TS (`.ts`) | AAC, MP3 or AC-3 | Files over HTTP, with seeking when the server reports a length, and live TS streams. |
 
 HLS, DASH and TS use the Vita's hardware H.264 decoder. AAC and MP3 use SceAudiodec, and AC-3 uses FFmpeg. VitaNuvio keeps
 picture and sound in step itself. Multiple audio languages can be switched in the player.

@@ -258,8 +258,6 @@ void playctx_copy(PlayCtx *dst, const PlayCtx *src) {
     dst->video_id = xstrdup(src->video_id);
     dst->fast_resume = src->fast_resume;
     dst->direct_provider = src->direct_provider;
-    dst->live_tv = src->live_tv;
-    dst->channel_ring = src->channel_ring;
     dst->recovery_ms = src->recovery_ms;
     dst->sleep_until = src->sleep_until;
     dst->ep_label = xstrdup(src->ep_label);

@@ -36,7 +36,7 @@ set(VN_SRC
   src/core/common.c src/core/json.c src/core/addon.c src/core/store.c src/core/jobs.c
   src/core/sync.c src/core/reader.c src/core/audio_boost.c src/core/subs.c src/core/collections.c
   src/core/hls.c src/core/aes128.c src/core/ts.c src/core/es.c src/core/media.c src/core/dash.c src/core/xml.c src/core/fmp4.c src/core/transcode.c src/player_es.c
-  src/scr_settings.c src/provider_anizone.c src/provider_moviebox.c src/scr_live.c src/scr_folder.c src/update.c src/scr_profiles.c
+  src/scr_settings.c src/provider_anizone.c src/provider_moviebox.c src/scr_folder.c src/update.c src/scr_profiles.c
   ${CMAKE_CURRENT_SOURCE_DIR}/deps/qrcodegen/c/qrcodegen.c)
 
 if(ASTRO_DESKTOP)
@@ -78,4 +78,4 @@ list(APPEND VPK_FILES
   ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE assets/LICENSE-VitaNuvio.txt
   ${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md assets/THIRD_PARTY_NOTICES-VitaNuvio.md
   ${WEBP_DIR}/COPYING assets/LICENSE-libwebp.txt)
-astro_create_vpk(VitaNuvio.vpk VNUV00001 VitaNuvio 01.07 eboot.bin ${VPK_FILES})
+astro_create_vpk(VitaNuvio.vpk VNUV00001 VitaNuvio 01.08 eboot.bin ${VPK_FILES})
