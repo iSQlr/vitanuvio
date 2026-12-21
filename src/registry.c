@@ -2,6 +2,7 @@
 #include "vn.h"
 #include "account.h"
 #include "jobs.h"
+#include "json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,7 @@ void addonref_stub(const AddonRef *r, Addon *stub) {
     stub->base_url = r->base_url;
     stub->name = r->name;
     stub->loaded = 1;
+    stub->enabled = 1;
 }
 
 Addon *reg_by_url(const char *manifest_url) {
@@ -80,6 +82,7 @@ static void manifest_done(void *ud) {
         int replaced = 0;
         for (int i = 0; i < g_naddons && res; i++) {
             if (strcmp(g_addons[i]->manifest_url, j->url) == 0) {
+                res->enabled = g_addons[i]->enabled;
                 addon_free(g_addons[i]);
                 g_addons[i] = res;
                 replaced = 1;
@@ -95,13 +98,17 @@ static void manifest_done(void *ud) {
 
 static void load_url_list(char **urls, int n) {
     for (int i = 0; i < n; i++) {
-        if (g_naddons >= MAX_ADDONS || !urls[i] || reg_by_url(urls[i])) continue;
-        Addon *a = addon_new(urls[i]);
+        if (g_naddons >= MAX_ADDONS || !urls[i]) continue;
+        int enabled = urls[i][0] != '!';
+        const char *url = enabled ? urls[i] : urls[i] + 1;
+        if (!*url || reg_by_url(url)) continue;
+        Addon *a = addon_new(url);
         if (!a) continue;
+        a->enabled = enabled;
         g_addons[g_naddons++] = a;
         ManifestJob *j = calloc(1, sizeof(ManifestJob));
         if (j) {
-            j->url = xstrdup(urls[i]);
+            j->url = xstrdup(url);
             g_manifests_pending++;
             jobs_submit(manifest_work, manifest_done, j);
         }
@@ -117,10 +124,26 @@ void reg_load(void) {
     g_addons_version++;
 }
 
+void reg_reload(void) {
+    for (int i = 0; i < g_naddons; i++) addon_free(g_addons[i]);
+    g_naddons = 0;
+    reg_load();
+}
+
 void reg_save(void) {
-    char *urls[MAX_ADDONS];
-    for (int i = 0; i < g_naddons; i++) urls[i] = g_addons[i]->manifest_url;
-    if (store_save_addon_urls(urls, g_naddons) != 0) vn_toast_err("Couldn't save your add-ons");
+    char *urls[MAX_ADDONS] = { 0 };
+    for (int i = 0; i < g_naddons; i++) {
+        urls[i] = g_addons[i]->enabled ? xstrdup(g_addons[i]->manifest_url)
+                                       : str_printf("!%s", g_addons[i]->manifest_url);
+        if (!urls[i]) {
+            for (int j = 0; j < i; j++) free(urls[j]);
+            vn_toast_err("Couldn't save your add-ons");
+            return;
+        }
+    }
+    int saved = store_save_addon_urls(urls, g_naddons);
+    for (int i = 0; i < g_naddons; i++) free(urls[i]);
+    if (saved != 0) vn_toast_err("Couldn't save your add-ons");
 }
 
 void reg_install(const char *input_url) {
@@ -156,10 +179,46 @@ void reg_move(int index, int delta) {
     account_addons_changed();
 }
 
+void reg_set_enabled(int index, int enabled) {
+    if (index < 0 || index >= g_naddons) return;
+    enabled = !!enabled;
+    if (g_addons[index]->enabled == enabled) return;
+    g_addons[index]->enabled = enabled;
+    reg_save();
+    g_addons_version++;
+    account_addons_changed();
+    char message[160];
+    snprintf(message, sizeof(message), "%s %s",
+             g_addons[index]->name ? g_addons[index]->name : "Add-on",
+             enabled ? "activated" : "deactivated");
+    vn_toast_ok(message);
+}
+
 void app_addons_set_urls(char **urls, int n) {
+    char *old_urls[MAX_ADDONS];
+    int old_enabled[MAX_ADDONS];
+    int old_count = g_naddons;
+    for (int i = 0; i < old_count; i++) {
+        old_urls[i] = xstrdup(g_addons[i]->manifest_url);
+        if (!old_urls[i]) {
+            for (int j = 0; j < i; j++) free(old_urls[j]);
+            vn_toast_err("Couldn't preserve add-on settings while syncing");
+            return;
+        }
+        old_enabled[i] = g_addons[i]->enabled;
+    }
     for (int i = 0; i < g_naddons; i++) addon_free(g_addons[i]);
     g_naddons = 0;
     load_url_list(urls, n);
+    for (int i = 0; i < g_naddons; i++) {
+        for (int j = 0; j < old_count; j++) {
+            if (old_urls[j] && !strcmp(g_addons[i]->manifest_url, old_urls[j])) {
+                g_addons[i]->enabled = old_enabled[j];
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < old_count; i++) free(old_urls[i]);
     reg_save();
     g_addons_version++;
 }
@@ -190,11 +249,19 @@ static void copy_head(PlayCtx *dst, const PlayCtx *src) {
     dst->meta_id = xstrdup(src->meta_id);
     dst->name = xstrdup(src->name);
     dst->poster = xstrdup(src->poster);
+    dst->tonight = src->tonight;
+    dst->release_year = src->release_year;
 }
 
 void playctx_copy(PlayCtx *dst, const PlayCtx *src) {
     copy_head(dst, src);
     dst->video_id = xstrdup(src->video_id);
+    dst->fast_resume = src->fast_resume;
+    dst->direct_provider = src->direct_provider;
+    dst->live_tv = src->live_tv;
+    dst->channel_ring = src->channel_ring;
+    dst->recovery_ms = src->recovery_ms;
+    dst->sleep_until = src->sleep_until;
     dst->ep_label = xstrdup(src->ep_label);
     dst->ep_title = xstrdup(src->ep_title);
     for (int i = 0; i < src->nq; i++) playctx_queue_add(dst, src->q_ids[i], src->q_labels[i], src->q_titles[i]);
@@ -219,10 +286,191 @@ int playctx_advance(PlayCtx *dst, const PlayCtx *c) {
     return 1;
 }
 
+uint64_t vn_stream_identity(const Stream *stream) {
+    const char *fields[] = { stream->addon_name, stream->filename, stream->binge_group, stream->name, stream->title };
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < AS_LEN(fields); i++) {
+        for (const unsigned char *c = (const unsigned char *)fields[i]; c && *c; c++)
+            hash = (hash ^ *c) * UINT64_C(1099511628211);
+        hash = (hash ^ 255) * UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+void vn_export_playback_report(void) {
+    char *source = str_printf("%s/playback-report-last.txt", store_dir());
+    char *output = str_printf("%s/playback-report.txt", store_dir());
+    size_t length = 0;
+    char *report = source ? file_read_all(source, &length) : NULL;
+    if (!report) vn_toast("No playback report yet");
+    else if (output && file_write_all(output, report, length) == 0)
+        vn_toast_ok(output);
+    else vn_toast_err("Couldn't save the playback report");
+    free(report);
+    free(output);
+    free(source);
+}
+
+int vn_episode_watched(const char *meta_id, const char *video_id, int season, int episode) {
+    if (season < 0 || episode < 0) video_id_episode(video_id, &season, &episode);
+    return season >= 0 && episode >= 0 && meta_id && watched_has(meta_id, season, episode);
+}
+
+char *vn_media_state_path(const char *kind, const char *id) {
+    if (!id || !*id) return NULL;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const unsigned char *c = (const unsigned char *)id; *c; c++)
+        hash = (hash ^ *c) * UINT64_C(1099511628211);
+    return str_printf("%s/%s-%016llx.txt", store_dir(), kind, (unsigned long long)hash);
+}
+
+static char *recovery_path(void) {
+    return str_printf("%s/playback-recovery.json", store_dir());
+}
+
+void vn_recovery_clear(void) {
+    char *path = recovery_path();
+    if (path) remove(path);
+    free(path);
+}
+
+void vn_recovery_save(const PlayCtx *ctx, const char *addon, uint64_t position, int started) {
+    if (!ctx->video_id || !ctx->meta_id || !ctx->type) return;
+    const char *values[] = { ctx->video_id, ctx->meta_id, ctx->type, ctx->name, ctx->ep_label, addon };
+    char *escaped[AS_LEN(values)];
+    int complete = 1;
+    for (size_t i = 0; i < AS_LEN(values); i++) {
+        escaped[i] = json_escape(values[i]);
+        if (!escaped[i]) complete = 0;
+    }
+    char *body = complete ? str_printf("{\"video\":%s,\"id\":%s,\"type\":%s,\"name\":%s,"
+                            "\"episode\":%s,\"addon\":%s,\"position\":%llu,\"started\":%d,\"year\":%d}",
+                            escaped[0], escaped[1], escaped[2], escaped[3], escaped[4], escaped[5],
+                            (unsigned long long)position, started, ctx->release_year) : NULL;
+    for (size_t i = 0; i < AS_LEN(values); i++) free(escaped[i]);
+    char *path = recovery_path();
+    if (path && body) file_write_all(path, body, strlen(body));
+    free(path);
+    free(body);
+}
+
+int vn_recovery_load(PlayCtx *ctx, char **addon, int *started) {
+    char *path = recovery_path();
+    size_t len = 0;
+    char *text = path ? file_read_all(path, &len) : NULL;
+    JNode *root = text ? json_parse(text, len) : NULL;
+    const char *video = json_str(root, "video"), *id = json_str(root, "id"), *type = json_str(root, "type");
+    int found = video && *video && id && *id && type && *type;
+    if (found) {
+        memset(ctx, 0, sizeof *ctx);
+        ctx->video_id = xstrdup(video);
+        ctx->meta_id = xstrdup(id);
+        ctx->type = xstrdup(type);
+        ctx->name = xstrdup(json_str(root, "name"));
+        ctx->ep_label = xstrdup(json_str(root, "episode"));
+        double year = json_num(root, "year", 0);
+        if (year >= 1800 && year <= 9999) ctx->release_year = (int)year;
+        const Progress *progress = progress_get(video);
+        if (progress) ctx->poster = xstrdup(progress->poster);
+        double position = json_num(root, "position", 0);
+        ctx->recovery_ms = position > 0 && position < 1e12 ? (uint64_t)position : 0;
+        *started = json_num(root, "started", 0) != 0;
+        *addon = xstrdup(json_str(root, "addon"));
+    }
+    json_free(root);
+    free(text);
+    free(path);
+    return found;
+}
+
+#define TONIGHT_LIMIT 20
+static PlayCtx tonight_items[TONIGHT_LIMIT];
+static int tonight_size;
+static char tonight_directory[300];
+
+static void tonight_load(void) {
+    const char *directory = store_dir();
+    if (!strcmp(directory, tonight_directory)) return;
+    for (int i = 0; i < tonight_size; i++) playctx_clear(&tonight_items[i]);
+    tonight_size = 0;
+    snprintf(tonight_directory, sizeof tonight_directory, "%s", directory);
+    char *path = str_printf("%s/tonight.json", directory);
+    size_t len = 0;
+    char *text = path ? file_read_all(path, &len) : NULL;
+    JNode *root = text ? json_parse(text, len) : NULL;
+    for (JNode *entry = root && root->type == J_ARR ? root->child : NULL;
+         entry && tonight_size < TONIGHT_LIMIT; entry = entry->next) {
+        const char *video = json_str(entry, "video"), *id = json_str(entry, "id"), *type = json_str(entry, "type");
+        if (!video || !id || !type) continue;
+        PlayCtx *ctx = &tonight_items[tonight_size++];
+        ctx->video_id = xstrdup(video);
+        ctx->meta_id = xstrdup(id);
+        ctx->type = xstrdup(type);
+        ctx->name = xstrdup(json_str(entry, "name"));
+        ctx->poster = xstrdup(json_str(entry, "poster"));
+        ctx->ep_label = xstrdup(json_str(entry, "episode"));
+        double year = json_num(entry, "year", 0);
+        ctx->release_year = year >= 1800 && year <= 9999 ? (int)year : 0;
+        ctx->tonight = 1;
+    }
+    json_free(root);
+    free(text);
+    free(path);
+}
+
+static void tonight_save(void) {
+    StrBuf json = { 0 };
+    sb_append(&json, "[");
+    for (int i = 0; i < tonight_size; i++) {
+        PlayCtx *ctx = &tonight_items[i];
+        char *v = json_escape(ctx->video_id), *id = json_escape(ctx->meta_id), *t = json_escape(ctx->type);
+        char *n = json_escape(ctx->name), *poster = json_escape(ctx->poster), *ep = json_escape(ctx->ep_label);
+        sb_printf(&json, "%s{\"video\":%s,\"id\":%s,\"type\":%s,\"name\":%s,\"poster\":%s,\"episode\":%s,\"year\":%d}",
+                  i ? "," : "", v, id, t, n, poster, ep, ctx->release_year);
+        free(v); free(id); free(t); free(n); free(poster); free(ep);
+    }
+    sb_append(&json, "]");
+    char *path = str_printf("%s/tonight.json", store_dir());
+    ensure_dir(store_dir());
+    if (path && json.s) file_write_all(path, json.s, json.len);
+    free(path);
+    sb_free(&json);
+}
+
+int tonight_count(void) { tonight_load(); return tonight_size; }
+
+const PlayCtx *tonight_at(int index) {
+    return index >= 0 && index < tonight_count() ? &tonight_items[index] : NULL;
+}
+
+int tonight_add(const PlayCtx *ctx) {
+    if (!ctx->video_id || !ctx->meta_id || !ctx->type) return -1;
+    int n = tonight_count();
+    for (int i = 0; i < n; i++) if (!strcmp(ctx->video_id, tonight_items[i].video_id)) return 0;
+    if (n >= TONIGHT_LIMIT) return -1;
+    PlayCtx copy = *ctx;
+    copy.nq = 0;
+    copy.tonight = 1;
+    playctx_copy(&tonight_items[tonight_size++], &copy);
+    tonight_save();
+    return 1;
+}
+
+int tonight_take(int index, PlayCtx *ctx) {
+    if (!tonight_at(index)) return 0;
+    if (ctx) *ctx = tonight_items[index];
+    else playctx_clear(&tonight_items[index]);
+    memmove(&tonight_items[index], &tonight_items[index + 1], (size_t)(--tonight_size - index) * sizeof *tonight_items);
+    memset(&tonight_items[tonight_size], 0, sizeof *tonight_items);
+    tonight_save();
+    return 1;
+}
+
 const char *vn_type_label(const char *type) {
     if (!type) return "";
     if (!strcmp(type, "movie")) return "Movies";
     if (!strcmp(type, "series")) return "Series";
+    if (!strcmp(type, "anime")) return "Anime";
     if (!strcmp(type, "tv")) return "TV";
     if (!strcmp(type, "channel")) return "Channels";
     return type;
@@ -244,6 +492,7 @@ void playctx_for_episode(PlayCtx *c, const Meta *m, int vidx, const char *type, 
     c->meta_id = xstrdup(meta_id);
     c->name = xstrdup(name);
     c->poster = xstrdup(poster);
+    if (m->release) c->release_year = atoi(m->release);
     c->video_id = xstrdup(v->id);
     c->ep_label = xstrdup(label);
     c->ep_title = xstrdup(v->title);
@@ -267,6 +516,9 @@ void stream_copy(Stream *dst, const Stream *src) {
     dst->url = xstrdup(src->url);
     dst->compat = src->compat;
     dst->quality = src->quality;
+    dst->fixed_height = src->fixed_height;
+    dst->downloadable = src->downloadable;
+    dst->filename = xstrdup(src->filename);
     if (src->nhdr > 0) {
         dst->hdr_names = calloc((size_t)src->nhdr, sizeof(char *));
         dst->hdr_values = calloc((size_t)src->nhdr, sizeof(char *));
@@ -281,7 +533,7 @@ void stream_copy(Stream *dst, const Stream *src) {
 }
 
 static const char *compat_text(Compat c) {
-    return c == COMPAT_LIKELY ? "Plays" : c == COMPAT_UNKNOWN ? "May not play" : "Won't play";
+    return c == COMPAT_LIKELY ? "Likely direct" : c == COMPAT_UNKNOWN ? "Unverified" : "May need transcoding";
 }
 
 float vn_compat_badge_w(Compat c) {
@@ -359,12 +611,31 @@ static int line_index(const char *list, const char *key) {
     return -1;
 }
 
+static int tv_catalog_index(const JNode *array, const HomeCat *cat) {
+    int i = 0;
+    for (const JNode *row = array && array->type == J_ARR ? array->child : NULL; row; row = row->next, i++) {
+        if (row->type == J_STR && !strcmp(row->str, cat->key)) return i;
+        const char *addon = json_str(row, "addonId"), *id = json_str(row, "catalogId"), *type = json_str(row, "type");
+        if (addon && id && type && cat->a->id && !strcmp(addon, cat->a->id) &&
+            !strcmp(id, cat->c->id) && !strcmp(type, cat->c->type)) return i;
+    }
+    return -1;
+}
+
 int vn_home_catalogs(HomeCat *out, int max) {
     int n = 0;
     const char *order = settings_get("home.order"), *hidden = settings_get("home.hidden");
+    char *tv_path = account_signed_in() && vn_setting_on("home.follow_tv", 0)
+        ? str_printf("%s/home-tv.json", store_dir()) : NULL;
+    size_t length = 0;
+    char *tv_json = tv_path ? file_read_all(tv_path, &length) : NULL;
+    JNode *tv = tv_json ? json_parse(tv_json, length) : NULL;
+    free(tv_json);
+    free(tv_path);
+    JNode *tv_rows = json_get(tv, "rows"), *tv_hidden = json_get(tv, "hidden_catalogs");
     for (int a = 0; a < g_naddons && n < max; a++) {
         Addon *ad = g_addons[a];
-        if (!ad->loaded) continue;
+        if (!ad->enabled || !ad->loaded) continue;
         for (int c = 0; c < ad->ncats && n < max; c++) {
             AddonCatalog *cat = &ad->cats[c];
             if (cat->requires_other_extra || cat->search_required) continue;
@@ -372,16 +643,18 @@ int vn_home_catalogs(HomeCat *out, int max) {
             h->a = ad;
             h->c = cat;
             snprintf(h->key, sizeof h->key, "%s|%s|%s", ad->manifest_url, cat->type, cat->id);
-            h->visible = line_index(hidden, h->key) < 0;
+            h->visible = line_index(hidden, h->key) < 0 && tv_catalog_index(tv_hidden, h) < 0;
         }
     }
     /* stable insertion sort by saved position; unknown rows keep their default place at the end */
     for (int i = 1; i < n; i++) {
         HomeCat t = out[i];
-        int ti = line_index(order, t.key);
+        int ti = tv_catalog_index(tv_rows, &t);
+        if (ti < 0) { ti = line_index(order, t.key); if (ti >= 0) ti += 10000; }
         int j = i - 1;
         while (j >= 0) {
-            int pj = line_index(order, out[j].key);
+            int pj = tv_catalog_index(tv_rows, &out[j]);
+            if (pj < 0) { pj = line_index(order, out[j].key); if (pj >= 0) pj += 10000; }
             int before = ti >= 0 && (pj < 0 || ti < pj);
             if (!before) break;
             out[j + 1] = out[j];
@@ -389,6 +662,7 @@ int vn_home_catalogs(HomeCat *out, int max) {
         }
         out[j + 1] = t;
     }
+    json_free(tv);
     return n;
 }
 
@@ -429,6 +703,20 @@ int vn_library_toggle_preview(const MetaPreview *p) {
     return on;
 }
 
+static int runtime_minutes(const char *runtime) {
+    if (!runtime || !*runtime) return 0;
+    char *end;
+    long number = strtol(runtime, &end, 10);
+    if (end == runtime || number <= 0 || number > 600) return 0;
+    while (*end == ' ') end++;
+    if (*end == 'h') {
+        long minutes = strtol(end + 1, NULL, 10);
+        if (minutes < 0 || minutes >= 60 || number > 10) return 0;
+        return (int)(number * 60 + minutes);
+    }
+    return !*end || *end == 'm' ? (int)number : 0;
+}
+
 int vn_library_toggle_meta(const char *type, const char *id, const char *name, const char *poster, const Meta *m) {
     if (!id) return 0;
     LibraryItem it = { (char *)id, (char *)type, (char *)name, (char *)poster, 0, { 0 } };
@@ -436,6 +724,7 @@ int vn_library_toggle_meta(const char *type, const char *id, const char *name, c
     if (had) libmeta_copy(&it.meta, &had->meta);
     else if (m) meta_from(&it.meta, m->background, m->description, m->release, m->rating ? atof(m->rating) : -1, m->genres);
     else libmeta_init(&it.meta);
+    if (!had && m) it.meta.runtime_minutes = runtime_minutes(m->runtime);
     int on = library_toggle_item(&it);
     libmeta_free(&it.meta);
     return on;

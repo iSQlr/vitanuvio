@@ -19,6 +19,7 @@ static int g_exit;
 
 static void close_screen(VnScreen *s) {
     s->closed = 1;
+    if (s->close) s->close(s);
     if (s->refs <= 0) {
         if (s->destroy) s->destroy(s);
         free(s);
@@ -279,28 +280,29 @@ void vn_choice_open(VnChoice *c, const char *title, const char *const *opts, int
     as_list_set(&c->l, c->n, AS_CLAMP(selected, 0, c->n ? c->n - 1 : 0));
     c->l.scroll_target = AS_MAX(0.f, c->l.index - 3.f);
     c->tag = tag;
-    c->open = 1;
+    c->open = c->n > 0;
     as_input_consume();
 }
 
 int vn_choice_frame(VnChoice *c) {
-    float open = as_spring(as_id("vn.choice"), c->open ? 1.f : 0.f, AS_SPRING_GLIDE);
+    float open = as_spring(as_idx(as_id("vn.choice"), (unsigned)(uintptr_t)c), c->open ? 1.f : 0.f, AS_SPRING_GLIDE);
     if (open < 0.01f) return -1;
     int chosen = -1;
     bool input = c->open != 0;
-    if (input && (as_pressed(AS_BACK) || as_pressed(AS_TRIANGLE))) { c->open = 0; input = false; as_input_consume(); }
-    as_scrim(open * 0.75f);
+    if (input && (as_pressed(AS_BACK) || as_pressed(AS_TRIANGLE) || as_pressed(AS_SELECT))) { c->open = 0; input = false; as_input_consume(); }
+    as_scrim(open * 0.88f);
     as_alpha_push(open);
     int vis_rows = AS_MIN(c->n, 6);
     float h = AS_U(4) * 2 + as_txt_h(AS_T_TITLE) + AS_U(2) + vis_rows * (AS_H_ROW + AS_HALF);
     AsRect box = as_center(as_screen(), AS_U(60), as_ceil8(h));
     AsRect in = as_sheet(box, open, true);
+    if (open >= 0.95f) as_fill(box, AS_R_LG, as_hexa(0x161B25, 1.0f));
     as_txt_fit(AS_T_TITLE, c->title, in.x, in.y, in.w, TH->text, AS_AL_LEFT);
     AsRect area = in;
     as_cut_top(&area, as_txt_h(AS_T_TITLE) + AS_U(2));
     AsRowSpec *rows = calloc((size_t)(c->n ? c->n : 1), sizeof(AsRowSpec));
     for (int i = 0; rows && i < c->n; i++) { rows[i].label = c->opts[i]; rows[i].acc = AS_ACC_NONE; }
-    int r = rows ? vn_list(as_id("vn.choice.list"), area, rows, c->n, &c->l, input, NULL) : -1;
+    int r = rows ? vn_list(as_idx(as_idx(as_id("vn.choice"), (unsigned)(uintptr_t)c), c->tag + 1), area, rows, c->n, &c->l, input, NULL) : -1;
     free(rows);
     as_alpha_pop();
     if (input) {

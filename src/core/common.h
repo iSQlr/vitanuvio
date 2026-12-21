@@ -36,9 +36,20 @@ void sb_printf(StrBuf *b, const char *fmt, ...) __attribute__((format(printf, 2,
 void sb_free(StrBuf *b);
 void format_time(char *out, size_t n, uint64_t ms);  /* h:mm:ss or m:ss */
 
+/* Timezone handling */
+typedef enum { TZ_UTC, TZ_SAST, TZ_LOCAL } TimeZone;
+TimeZone tz_from_string(const char *s);
+const char *tz_name(TimeZone tz);
+uint64_t tz_convert(uint64_t utc_ms, TimeZone tz);
+void format_time_tz(char *out, size_t n, uint64_t utc_ms, TimeZone tz, int show_zone);
+void format_date_tz(char *out, size_t n, uint64_t utc_ms, TimeZone tz);
+
 /* File helpers */
 char *file_read_all(const char *path, size_t *len_out);
 int file_write_all(const char *path, const void *data, size_t len); /* atomic-ish */
 void ensure_dir(const char *path);
+/* Playback log (DATA_DIR/playback.log), to send when a stream won't play. reset: start a new log. */
+void vn_plog_reset(void);
+void vn_plog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 #endif

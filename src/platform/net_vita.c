@@ -10,6 +10,8 @@
 #include <curl/curl.h>
 
 #include <inttypes.h>
+#include <sys/socket.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +29,32 @@
 
 static int g_tmpl = -1;
 static void *g_net_mem = NULL;
+
+/* Share DNS and TLS sessions only. libcurl cannot safely share its connection
+ * cache across concurrent workers, even with the share lock callbacks. Each
+ * easy/multi owner keeps its own connections. */
+static CURLSH *g_share;
+static pthread_mutex_t g_share_mu[CURL_LOCK_DATA_LAST];
+
+static void share_lock(CURL *e, curl_lock_data data, curl_lock_access access, void *ud) {
+    (void)e; (void)access; (void)ud;
+    if ((int)data >= 0 && data < CURL_LOCK_DATA_LAST) pthread_mutex_lock(&g_share_mu[data]);
+}
+
+static void share_unlock(CURL *e, curl_lock_data data, void *ud) {
+    (void)e; (void)ud;
+    if ((int)data >= 0 && data < CURL_LOCK_DATA_LAST) pthread_mutex_unlock(&g_share_mu[data]);
+}
+
+static void share_init(void) {
+    for (int i = 0; i < CURL_LOCK_DATA_LAST; i++) pthread_mutex_init(&g_share_mu[i], NULL);
+    g_share = curl_share_init();
+    if (!g_share) return;
+    curl_share_setopt(g_share, CURLSHOPT_LOCKFUNC, share_lock);
+    curl_share_setopt(g_share, CURLSHOPT_UNLOCKFUNC, share_unlock);
+    curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+    curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+}
 
 int net_init(void) {
     sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
@@ -54,10 +82,13 @@ int net_init(void) {
     sceHttpSetAutoRedirect(g_tmpl, SCE_TRUE);
     sceHttpSetResponseHeaderMaxSize(g_tmpl, 16 * 1024);
     curl_global_init(CURL_GLOBAL_DEFAULT);
+    share_init();
     return 0;
 }
 
 void net_fini(void) {
+    if (g_share) curl_share_cleanup(g_share);
+    g_share = NULL;
     curl_global_cleanup();
     if (g_tmpl >= 0) sceHttpDeleteTemplate(g_tmpl);
     g_tmpl = -1;
@@ -73,6 +104,11 @@ int net_is_connected(void) {
     int state = 0;
     if (sceNetCtlInetGetState(&state) < 0) return 0;
     return state == SCE_NETCTL_STATE_CONNECTED;
+}
+
+int net_is_wifi(void) {
+    SceNetCtlInfo info = { 0 };
+    return net_is_connected() && sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_SSID, &info) >= 0 && *info.ssid;
 }
 
 static int method_id(const char *m) {
@@ -211,18 +247,22 @@ static void curl_common(CURL *e, const char *url, struct curl_slist *h) {
     curl_easy_setopt(e, CURLOPT_LOW_SPEED_TIME, 30L);
     curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(e, CURLOPT_ACCEPT_ENCODING, "");   /* gzip / zstd where offered */
+    if (g_share) curl_easy_setopt(e, CURLOPT_SHARE, g_share);
+    curl_easy_setopt(e, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(e, CURLOPT_BUFFERSIZE, 128L * 1024);    /* fewer, larger reads on the slow CPU */
 }
 
 typedef struct { char *buf; size_t len, cap, max; int too_big; } MemBuf;
 
 static size_t mem_write(char *p, size_t sz, size_t n, void *ud) {
     MemBuf *m = ud;
+    if (!sz || !n) return 0;
+    if (m->len >= m->max || n > (m->max - m->len - 1) / sz) { m->too_big = 1; return 0; }
     size_t add = sz * n;
-    if (m->len + add + 1 > m->max) { m->too_big = 1; return 0; }
     if (m->len + add + 1 > m->cap) {
-        size_t nc = m->cap ? m->cap * 2 : 64 * 1024;
-        while (nc < m->len + add + 1) nc *= 2;
-        if (nc > m->max + 1) nc = m->max + 1;
+        size_t nc = m->cap ? m->cap : 64 * 1024;
+        if (nc > m->max) nc = m->max;
+        while (nc < m->len + add + 1) nc = nc > m->max / 2 ? m->max : nc * 2;
         char *nb = realloc(m->buf, nc);
         if (!nb) return 0;
         m->buf = nb;
@@ -235,7 +275,7 @@ static size_t mem_write(char *p, size_t sz, size_t n, void *ud) {
 }
 
 /* status (>0), or a negative curl error (-1000 - CURLcode) */
-static int curl_request(const char *method, const char *url, const HttpHeader *hdrs, int nhdrs,
+static int curl_request(const char *method, const char *url, const HttpHeader *hdrs, int nhdrs, int verified,
                         const char *body, size_t body_len, char **out, size_t *out_len, size_t max_len) {
     *out = NULL;
     if (out_len) *out_len = 0;
@@ -244,7 +284,15 @@ static int curl_request(const char *method, const char *url, const HttpHeader *h
     struct curl_slist *h = curl_headers(hdrs, nhdrs, NULL);
     MemBuf m = { NULL, 0, 0, max_len, 0 };
     curl_common(e, url, h);
-    curl_easy_setopt(e, CURLOPT_TIMEOUT, 60L);
+    if (verified) {
+        curl_easy_setopt(e, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(e, CURLOPT_SSL_VERIFYHOST, 2L);
+        curl_easy_setopt(e, CURLOPT_CAINFO, "app0:assets/cacert.pem");
+        curl_easy_setopt(e, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
+        curl_easy_setopt(e, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
+        curl_easy_setopt(e, CURLOPT_FOLLOWLOCATION, 0L);
+    }
+    curl_easy_setopt(e, CURLOPT_TIMEOUT, verified ? 15L : 60L);
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, mem_write);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, &m);
     if (method && strcmp(method, "GET")) {
@@ -272,11 +320,16 @@ static int curl_request(const char *method, const char *url, const HttpHeader *h
 
 int http_request(const char *method, const char *url, const HttpHeader *hdrs, int nhdrs,
                  const char *body, size_t body_len, char **out, size_t *out_len, size_t max_len) {
-    int st = curl_request(method, url, hdrs, nhdrs, body, body_len, out, out_len, max_len);
+    int st = curl_request(method, url, hdrs, nhdrs, 0, body, body_len, out, out_len, max_len);
     if (st > 0 || st == -2) return st;
     /* curl couldn't connect at all: try the system's HTTP library before giving up */
     int st2 = sce_http_request(method, url, hdrs, nhdrs, body, body_len, out, out_len, max_len);
     return st2 > 0 ? st2 : st;
+}
+
+int http_request_verified(const char *method, const char *url, const HttpHeader *hdrs, int nhdrs,
+                          const char *body, size_t body_len, char **out, size_t *out_len, size_t max_len) {
+    return curl_request(method, url, hdrs, nhdrs, 1, body, body_len, out, out_len, max_len);
 }
 
 /* Streaming GET (the video player's Reader): curl's multi interface in pull mode. hs_read
@@ -343,15 +396,24 @@ static size_t cs_header(char *p, size_t sz, size_t n, void *ud) {
     return len;
 }
 
-static void cs_pump(CurlStream *s, int timeout_ms) {
+static void cs_pump(CurlStream *s, int timeout_ms, int opening) {
     int running = 0;
-    curl_multi_perform(s->m, &running);
+    if (curl_multi_perform(s->m, &running) != CURLM_OK) goto failed;
     int left;
     CURLMsg *msg;
     while ((msg = curl_multi_info_read(s->m, &left)))
         if (msg->msg == CURLMSG_DONE) { s->done = 1; s->res = msg->data.result; }
-    if (!s->done && running) curl_multi_poll(s->m, NULL, 0, timeout_ms, NULL);
-    else if (!running && !s->done) s->done = 1;
+    /* perform may already have delivered this read. Polling now holds those
+     * bytes until the next socket event, delaying the demuxer. */
+    if (!s->done && running) {
+        if (s->off == s->len && !(opening && s->headers_done))
+            if (curl_multi_poll(s->m, NULL, 0, timeout_ms, NULL) != CURLM_OK) goto failed;
+    }
+    else if (!running && !s->done) goto failed;
+    return;
+failed:
+    s->done = 1;
+    s->res = CURLE_RECV_ERROR;
 }
 
 static void cs_free(CurlStream *s) {
@@ -361,6 +423,24 @@ static void cs_free(CurlStream *s) {
     curl_slist_free_all(s->h);
     free(s->buf);
     free(s);
+}
+
+/* Set the receive window before TCP negotiates scaling. A small default
+ * window limits throughput to roughly one window per round trip. */
+static int stream_socket_options(void *data, curl_socket_t fd, curlsocktype purpose) {
+    (void)data;
+    if (purpose != CURLSOCKTYPE_IPCXN) return CURL_SOCKOPT_OK;
+    int before = 0, after = 0;
+    socklen_t len = sizeof before;
+    if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &before, &len) != 0)
+        return CURL_SOCKOPT_OK;
+    for (int size = 256 * 1024; size > before; size /= 2) {
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size) == 0) break;
+    }
+    len = sizeof after;
+    if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &after, &len) == 0)
+        vn_plog("stream: TCP receive buffer %d -> %d bytes", before, after);
+    return CURL_SOCKOPT_OK;
 }
 
 static CurlStream *cs_open(const char *url, const HttpHeader *hdrs, int nhdrs, uint64_t offset,
@@ -374,16 +454,22 @@ static CurlStream *cs_open(const char *url, const HttpHeader *hdrs, int nhdrs, u
     s->h = curl_headers(hdrs, nhdrs, range);
     if (!s->e || !s->m) { cs_free(s); return NULL; }
     curl_common(s->e, url, s->h);
+    curl_easy_setopt(s->e, CURLOPT_SOCKOPTFUNCTION, stream_socket_options);
     curl_easy_setopt(s->e, CURLOPT_ACCEPT_ENCODING, NULL);   /* byte ranges must be raw */
     curl_easy_setopt(s->e, CURLOPT_WRITEFUNCTION, cs_write);
     curl_easy_setopt(s->e, CURLOPT_WRITEDATA, s);
     curl_easy_setopt(s->e, CURLOPT_HEADERFUNCTION, cs_header);
     curl_easy_setopt(s->e, CURLOPT_HEADERDATA, s);
-    curl_multi_add_handle(s->m, s->e);
+    if (curl_multi_add_handle(s->m, s->e) != CURLM_OK) { cs_free(s); return NULL; }
     uint64_t until = now_ms() + 30000;
-    while (!s->headers_done && !s->done && !s->aborted && now_ms() < until) cs_pump(s, 200);
+    while (!s->headers_done && !s->done && !s->aborted && now_ms() < until) cs_pump(s, 200, 1);
     long code = 0;
     curl_easy_getinfo(s->e, CURLINFO_RESPONSE_CODE, &code);
+    if ((code == 200 || code == 206) && (!s->headers_done || s->aborted || (s->done && s->res != CURLE_OK))) {
+        *status_out = -1000 - (int)(s->res ? s->res : CURLE_RECV_ERROR);
+        cs_free(s);
+        return NULL;
+    }
     if (code != 200 && code != 206) {
         *status_out = code > 0 ? (int)code : (s->done ? -1000 - (int)s->res : -1);
         cs_free(s);
@@ -391,7 +477,11 @@ static CurlStream *cs_open(const char *url, const HttpHeader *hdrs, int nhdrs, u
     }
     *status_out = (int)code;
     if (code == 206) {
-        *start_out = s->have_cr ? s->cr_start : offset;
+        if (offset && !s->have_cr) {
+            cs_free(s);
+            return NULL;
+        }
+        *start_out = s->have_cr ? s->cr_start : 0;
         *total_out = s->have_cr && s->cr_total ? s->cr_total : (s->have_clen ? *start_out + s->clen : 0);
     } else {
         *start_out = 0;
@@ -411,8 +501,13 @@ static int cs_read(CurlStream *s, void *buf, size_t len) {
             return (int)n;
         }
         if (s->done) return s->res == CURLE_OK ? 0 : -1000 - (int)s->res;
-        if (s->paused) { s->paused = 0; curl_easy_pause(s->e, CURLPAUSE_CONT); }
-        cs_pump(s, 100);
+        if (s->paused) {
+            s->paused = 0;
+            CURLcode rc = curl_easy_pause(s->e, CURLPAUSE_CONT);
+            if (rc != CURLE_OK) return -1000 - (int)rc;
+            if (s->off < s->len) continue;
+        }
+        cs_pump(s, 100, 0);
     }
 }
 
@@ -475,12 +570,16 @@ HttpStream *hs_open(const char *url, const HttpHeader *hdrs, int nhdrs, uint64_t
     if (status == 206) {
         char *hdr = NULL;
         unsigned hsize = 0;
-        uint64_t start = offset, total = 0;
+        uint64_t start = UINT64_MAX, total = 0;
         if (sceHttpGetAllResponseHeaders(req, &hdr, &hsize) >= 0 && hdr) {
             const char *val = NULL;
             unsigned vlen = 0;
             if (sceHttpParseResponseHeader(hdr, hsize, "Content-Range", &val, &vlen) >= 0 && val)
                 parse_content_range(val, vlen, &start, &total);
+        }
+        if (start == UINT64_MAX) {
+            if (offset) { close_request(conn, req); return NULL; }
+            start = 0;
         }
         if (total == 0 && have_len) total = start + clen;
         *start_out = start;

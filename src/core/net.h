@@ -12,6 +12,7 @@ typedef struct {
 int net_init(void);
 void net_fini(void);
 int net_is_connected(void);
+int net_is_wifi(void);
 
 /* Simple GET. Returns HTTP status (>0) or negative error. *out is NUL-terminated,
  * caller frees. Response larger than max_len fails. */
@@ -22,6 +23,9 @@ int http_get(const char *url, const HttpHeader *hdrs, int nhdrs,
  * http_get; non-2xx bodies are returned too so callers can read error JSON. */
 int http_request(const char *method, const char *url, const HttpHeader *hdrs, int nhdrs,
                  const char *body, size_t body_len, char **out, size_t *out_len, size_t max_len);
+
+int http_request_verified(const char *method, const char *url, const HttpHeader *hdrs, int nhdrs,
+                          const char *body, size_t body_len, char **out, size_t *out_len, size_t max_len);
 
 /* Streaming GET from a byte offset (for the video player). */
 typedef struct HttpStream HttpStream;

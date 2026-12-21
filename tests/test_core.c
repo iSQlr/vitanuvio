@@ -10,6 +10,12 @@
 #include "../src/core/reader.h"
 #include "../src/core/store.h"
 #include "../src/core/sync.h"
+#include "../src/core/aes128.h"
+#include "../src/core/es.h"
+#include "../src/core/fmp4.h"
+#include "../src/core/dash.h"
+#include "../src/core/hls.h"
+#include "../src/core/ts.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -32,6 +38,19 @@ static char g_last_url[1024];
 int net_init(void) { return 0; }
 void net_fini(void) {}
 int net_is_connected(void) { return 1; }
+
+int http_request_verified(const char *method, const char *url, const HttpHeader *hdrs, int nhdrs,
+                          const char *body, size_t body_len, char **out, size_t *out_len, size_t max_len) {
+    if (!strcmp(url, "https://example.net/.well-known/nuvio")) {
+        const char *document = "{\"version\":1,\"service\":\"nuvio\",\"self_hosted\":true,"
+                               "\"backend_url\":\"https://api.example.net/\","
+                               "\"publishable_key\":\"public-test\",\"capabilities\":{\"email_password_auth\":true}}";
+        *out = xstrdup(document);
+        if (out_len) *out_len = strlen(document);
+        return 200;
+    }
+    return http_request(method, url, hdrs, nhdrs, body, body_len, out, out_len, max_len);
+}
 
 int http_get(const char *url, const HttpHeader *hdrs, int nhdrs, char **out, size_t *out_len, size_t max_len) {
     (void)hdrs; (void)nhdrs; (void)max_len;
@@ -88,7 +107,13 @@ int http_request(const char *method, const char *url, const HttpHeader *hdrs, in
         resp = "{\"access_token\":\"AT2\",\"expires_in\":3600,\"refresh_token\":\"RT2\"}";
     } else if (strstr(url, "/rest/v1/")) {
         if (g_rpc_401_once) { g_rpc_401_once = 0; st = 401; resp = "{\"message\":\"JWT expired\"}"; }
-        else if (strstr(url, "rpc/sync_pull_watch_progress")) {
+        else if (strstr(url, "rpc/sync_get_watch_progress_delta_cursor")) {
+            st = 200; resp = "41";
+        } else if (strstr(url, "rpc/sync_pull_watch_progress_delta")) {
+            st = 200;
+            resp = "[{\"event_id\":42,\"operation\":\"delete\",\"content_id\":\"tt0903747\","
+                   "\"content_type\":\"series\",\"season\":2,\"episode\":3}]";
+        } else if (strstr(url, "rpc/sync_pull_watch_progress")) {
             st = 200;
             resp = "[{\"content_id\":\"tt0903747\",\"content_type\":\"series\",\"video_id\":\"tt0903747:2:3\","
                    "\"season\":2,\"episode\":3,\"position\":600000,\"duration\":2800000,\"last_watched\":1900000000000},"
@@ -113,6 +138,12 @@ int http_request(const char *method, const char *url, const HttpHeader *hdrs, in
             resp = "[{\"content_id\":\"tt1\",\"content_type\":\"movie\",\"name\":\"One\",\"poster\":\"p1\",\"added_at\":2,"
                    "\"background\":\"b1\",\"description\":\"First\",\"release_info\":\"2001\",\"imdb_rating\":7.5,"
                    "\"genres\":[\"Action\"],\"addon_base_url\":\"https://cat.example\",\"poster_shape\":\"POSTER\"}]";
+        } else if (strstr(url, "rpc/sync_pull_watched_items_delta")) {
+            st = 200;
+            resp = "[{\"event_id\":51,\"operation\":\"delete\",\"content_id\":\"tt0903747\","
+                   "\"content_type\":\"series\",\"season\":1,\"episode\":1}]";
+        } else if (strstr(url, "rpc/sync_pull_home_catalog_settings")) {
+            st = 200; resp = "[{\"settings_json\":{\"rows\":[\"test-catalog\"]}}]";
         } else if (strstr(url, "rpc/sync_pull_watched_items")) {
             st = 200;
             resp = "[{\"content_id\":\"tt0903747\",\"content_type\":\"series\",\"season\":1,\"episode\":1}]";
@@ -228,8 +259,14 @@ static Addon *load_cinemeta(void) {
 static void test_manifest_catalog_meta(void) {
     Addon *a = load_cinemeta();
     CHECK(a->loaded);
+    CHECK(a->enabled);
     CHECK_STR(a->name, "Cinemeta");
     CHECK_STR(a->base_url, "https://v3-cinemeta.strem.io");
+    CHECK(a->nres > 0 && a->ncats > 0);
+    CHECK(addon_supports(a, "meta", "series", "tt0903747"));
+    a->enabled = 0;
+    CHECK(!addon_supports(a, "meta", "series", "tt0903747"));
+    a->enabled = 1;
     CHECK(addon_supports(a, "meta", "series", "tt0903747"));
     CHECK(addon_supports(a, "meta", "movie", "tt0111161"));
     CHECK(!addon_supports(a, "meta", "movie", "kitsu:1"));
@@ -288,6 +325,8 @@ static void test_manifest_catalog_meta(void) {
     }
     m = addon_fetch_meta(a, "movie", "tt0111161");
     CHECK(m && m->name && m->nvideos == 0 && m->description);
+    CHECK(m && m->trailer_id && !strcmp(m->trailer_id, "PLl99DlL6b4"));
+    CHECK(m && m->cast && strstr(m->cast, "Tim Robbins"));
     if (m) printf("  movie: %s (%s) genres=%s\n", m->name, m->release, m->genres);
     meta_free(m);
     CHECK(addon_fetch_meta(a, "movie", "tt0000000") == NULL);
@@ -313,7 +352,7 @@ static void test_streams(void) {
     CHECK(all.count == 4);
     /* 720p x264 mp4 first, 480p mp4 second, unknown, then x265 mkv last */
     CHECK(all.items[0].compat == COMPAT_LIKELY && all.items[0].quality == 720);
-    CHECK(all.items[1].compat == COMPAT_LIKELY && all.items[1].quality == 480);
+    CHECK(all.items[1].compat == COMPAT_UNKNOWN && all.items[1].quality == 480);
     CHECK(all.items[2].compat == COMPAT_UNKNOWN);
     CHECK(all.items[3].compat == COMPAT_UNLIKELY);
     CHECK(all.items[0].nhdr == 2);
@@ -333,10 +372,10 @@ static void test_store(void) {
     CHECK(n == 1 && strcmp(urls[0], DEFAULT_ADDON_URL) == 0);
     for (int i = 0; i < n; i++) free(urls[i]);
     free(urls);
-    char *save[] = { "https://a/manifest.json", "https://b/manifest.json" };
+    char *save[] = { "https://a/manifest.json", "!https://b/manifest.json" };
     CHECK(store_save_addon_urls(save, 2) == 0);
     n = store_load_addon_urls(&urls);
-    CHECK(n == 2 && !strcmp(urls[1], "https://b/manifest.json"));
+    CHECK(n == 2 && !strcmp(urls[1], "!https://b/manifest.json"));
     for (int i = 0; i < n; i++) free(urls[i]);
     free(urls);
 
@@ -344,7 +383,7 @@ static void test_store(void) {
     progress_update("tt1", "tt1", "movie", "Movie \"One\"", "http://p/1.jpg", NULL, 120000, 6000000);
     progress_update("tt2:1:1", "tt2", "series", "Show", NULL, "S1E1", 5000000, 5100000);  /* finished */
     progress_update("tt2:1:2", "tt2", "series", "Show", NULL, "S1E2", 60000, 5100000);
-    progress_update("tt3", "tt3", "movie", "Short", NULL, NULL, 10000, 6000000);          /* < 30s */
+    progress_update("tt3", "tt3", "movie", "Short", NULL, NULL, 1000, 6000000);          /* < 5s */
     progress_save();
     progress_free_all();
     progress_load();
@@ -357,6 +396,10 @@ static void test_store(void) {
         CHECK_STR(list[0]->video_id, "tt2:1:2"); /* newest first */
         CHECK_STR(list[1]->video_id, "tt1");
     }
+    progress_update("short", "short", "movie", "In progress", NULL, NULL, 6000, 0);
+    c = progress_continue_list(list, 10);
+    CHECK(c == 3 && progress_is_resumable(progress_get("short")));
+    progress_remove("short");
     CHECK(progress_latest_for_meta("tt2") && !strcmp(progress_latest_for_meta("tt2")->video_id, "tt2:1:2"));
     /* update existing with its own strings (aliasing) */
     p = progress_get("tt1");
@@ -407,6 +450,23 @@ static void *quit_later(void *arg) {
 }
 
 static void test_reader(void) {
+    const char *path = DATA_DIR "/local-video-test.bin";
+    const unsigned char local_data[] = { 0, 4, 6, 9, 10, 2 };
+    char local_error[128];
+    uint8_t local_result[8];
+    CHECK(file_write_all(path, local_data, sizeof local_data) == 0);
+    Reader *local = reader_open_file(path, local_error, sizeof local_error);
+    CHECK(local && reader_size(local) == sizeof local_data);
+    if (local) {
+        CHECK(reader_read(local, local_result, 2, sizeof local_result) == 4);
+        CHECK(!memcmp(local_result, local_data + 2, 4));
+        CHECK(reader_read(local, local_result, sizeof local_data, 1) == 0);
+        CHECK(reader_read(local, local_result, 1, 2) == 2 && local_result[0] == 4 && local_result[1] == 6);
+        CHECK(reader_buffered_frac(local) == 1.0f);
+        reader_release(local);
+    }
+    remove(path);
+
     g_blob_len = 20 * 1024 * 1024 + 12345;
     g_blob = malloc(g_blob_len);
     for (uint64_t i = 0; i < g_blob_len; i++) g_blob[i] = (uint8_t)((i * 2654435761u) >> 13);
@@ -502,6 +562,30 @@ static void test_sync(void) {
     json_free(b);
     CHECK(strstr(g_last_url, "rpc/sync_push_watch_progress") != NULL);
 
+    ApiProgress remove = { .content_id = "tt0903747", .video_id = "tt0903747:2:3", .season = 2, .episode = 3, .removed = 1 };
+    CHECK(api_push_progress(&s, &remove, 1) == 0);
+    CHECK(strstr(g_last_url, "/sync_delete_watch_progress") && strstr(g_last_body, "tt0903747_s2e3"));
+    uint64_t cursor = 0;
+    CHECK(api_watch_cursor(&s, 0, &cursor) == 0 && cursor == 41);
+    ApiProgress *delta = NULL;
+    int changes = 0;
+    CHECK(api_pull_progress_delta(&s, cursor, &delta, &changes) == 0 && changes == 1);
+    CHECK(changes == 1 && delta[0].removed && delta[0].event_id == 42 && !strcmp(delta[0].video_id, "tt0903747:2:3"));
+    api_progress_free(delta, changes);
+    ApiWatched *history = NULL;
+    CHECK(api_pull_watched_delta(&s, 50, &history, &changes) == 0 && changes == 1);
+    CHECK(changes == 1 && history[0].removed && history[0].event_id == 51);
+    api_watched_free(history, changes);
+    char *tv_home = api_pull_tv_home(&s);
+    CHECK(tv_home && strstr(tv_home, "test-catalog"));
+    free(tv_home);
+    Session custom = { 0 };
+    CHECK(api_discover_server("example.net", &custom, err, sizeof err) == 0);
+    CHECK_STR(custom.backend_url, "https://api.example.net");
+    CHECK_STR(custom.publishable_key, "public-test");
+    session_clear(&custom);
+    CHECK(api_discover_server("http://example.net", &custom, err, sizeof err) < 0);
+
     ApiLibraryItem *li; int nl;
     CHECK(api_pull_library(&s, &li, &nl) == 0 && nl == 1 && !strcmp(li[0].name, "One"));
     CHECK(nl == 1 && li[0].meta.background && !strcmp(li[0].meta.background, "b1") && li[0].meta.imdb_rating == 7.5);
@@ -540,6 +624,14 @@ static void test_sync(void) {
     ApiWatched *w; int nw;
     CHECK(api_pull_watched(&s, &w, &nw) == 0 && nw == 1 && w[0].episode == 1);
     api_watched_free(w, nw);
+    WatchedChange change = { "tt0903747", "series", "Breaking Bad", 1, 3, 1, 1700000000000ULL };
+    CHECK(api_push_watched(&s, &change, 1, 1) == 0);
+    CHECK(strstr(g_last_body, "\"p_items\":[") && strstr(g_last_body, "\"episode\":3") &&
+          strstr(g_last_body, "\"watched_at\":1700000000000"));
+    change.watched = 0;
+    CHECK(api_push_watched(&s, &change, 1, 0) == 0);
+    CHECK(strstr(g_last_body, "\"p_keys\":[") && strstr(g_last_body, "\"season\":1"));
+
     ApiProfile *pf; int npf;
     CHECK(api_pull_profiles(&s, &pf, &npf) == 0 && npf == 2 && !strcmp(pf[1].name, "Kids"));
     api_profiles_free(pf, npf);
@@ -569,6 +661,9 @@ static void test_store_sync(void) {
     progress_free_all();
     progress_update("tt9:1:1", "tt9", "series", "Nine", NULL, "S1E1", 100000, 200000);
     const Progress *d[10];
+    CHECK(progress_is_current_episode("tt9", "tt9:1:1"));
+    CHECK(!progress_is_current_episode("tt9", "tt9:1:2"));
+    CHECK(!progress_is_current_episode("tt10", "tt9:1:1"));
     CHECK(progress_dirty_list(d, 10) == 1);
     uint64_t lw = progress_get("tt9:1:1")->last_watched;
     progress_mark_clean("tt9:1:1", lw);
@@ -576,6 +671,10 @@ static void test_store_sync(void) {
     /* older remote entry must not overwrite newer local one */
     CHECK(progress_merge_remote("tt9:1:1", "tt9", "series", 1, 1, 5000, 200000, 1) == 0);
     CHECK(progress_get("tt9:1:1")->position_ms == 100000);
+    progress_update("tt9:1:1", "tt9", "series", "Nine", NULL, "S1E1", 100000, 200000);
+    lw = progress_get("tt9:1:1")->last_watched;
+    CHECK(progress_merge_remote("tt9:1:1", "tt9", "series", 1, 1, 150000, 200000, lw + 1000) == 0);
+    progress_mark_clean("tt9:1:1", lw);
     CHECK(progress_merge_remote("tt9:1:1", "tt9", "series", 1, 1, 150000, 200000, lw + 1000) == 1);
     CHECK(progress_get("tt9:1:1")->position_ms == 150000 && !progress_get("tt9:1:1")->dirty);
     CHECK(progress_merge_remote("tt8", "tt8", "movie", -1, -1, 60000, 900000, lw + 5000) == 1);
@@ -584,6 +683,17 @@ static void test_store_sync(void) {
     CHECK_STR(progress_get("tt8")->name, "Eight");
     progress_set_next_up("tt9:1:2", "tt9", "series", "Nine", NULL, "S1E2");
     CHECK(progress_get("tt9:1:2")->next_up && progress_dirty_list(d, 10) == 0);
+    CHECK(!progress_is_current_episode("tt9", "tt9:1:2"));
+    CHECK(progress_is_current_episode("tt9", "tt9:1:1"));
+    CHECK(progress_reset("tt8"));
+    progress_free_all();
+    progress_load();
+    const Progress *removed = progress_get("tt8");
+    CHECK(removed && removed->removed && removed->dirty && !progress_is_resumable(removed));
+    CHECK(progress_merge_remote("tt8", "tt8", "movie", -1, -1, 60000, 900000, lw + 10000) == 0);
+    if (removed) progress_mark_clean("tt8", removed->last_watched);
+    progress_remote_delete("tt8", "tt8", -1, -1);
+    CHECK(!progress_get("tt8"));
     progress_free_all();
 
     library_load();
@@ -629,6 +739,39 @@ static void test_store_sync(void) {
     char *keys[] = { "tt6" };
     watched_replace(keys, 1);
     CHECK(watched_has("tt6", -1, -1) && watched_has("tt5", 1, 2));
+    WatchedItem items[] = { { 1, 2 }, { 1, 3 } };
+    watched_set_many("tt5", items, 2, 1);
+    CHECK(watched_has("tt5", 1, 2) && watched_has("tt5", 1, 3));
+    watched_set_many("tt5", items, 1, 0);
+    CHECK(!watched_has("tt5", 1, 2) && watched_has("tt5", 1, 3));
+    watched_load();
+    CHECK(!watched_has("tt5", 1, 2) && watched_has("tt5", 1, 3));
+    WatchedItem previous;
+    CHECK(watched_recent_episode("tt5", &previous) && previous.season == 1 && previous.episode == 3);
+    CHECK(!watched_recent_episode("tt6", &previous));
+    CHECK(!watched_recent_episode("tt", &previous));
+    WatchedItem remote_episode = { 1, 3 };
+    watched_queue("tt5", "series", "Show", &remote_episode, 1, 1);
+    watched_load();
+    WatchedChange pending[2];
+    CHECK(watched_pending(pending, 2) == 1);
+    CHECK(pending[0].watched && pending[0].season == 1 && pending[0].episode == 3);
+    watched_set_many("tt5", &remote_episode, 1, 0);
+    watched_queue("tt5", "series", "Show", &remote_episode, 1, 0);
+    watched_ack(pending, 1);
+    free(pending[0].meta_id); free(pending[0].type); free(pending[0].title);
+    char *stale_remote[] = { "tt5_s1e3" };
+    watched_replace(stale_remote, 1);
+    CHECK(!watched_has("tt5", 1, 3));
+    CHECK(watched_pending(pending, 2) == 1 && !pending[0].watched);
+    const WatchedChange *queued = watched_pending_at(0);
+    CHECK(queued && !queued->watched && queued->episode == 3);
+    CHECK(watched_pending_at(-1) == NULL && watched_pending_at(1) == NULL);
+    CHECK(!watched_recent_episode("tt5", &previous));
+    watched_ack(pending, 1);
+    CHECK(watched_pending_at(0) == NULL);
+    free(pending[0].meta_id); free(pending[0].type); free(pending[0].title);
+
 
     settings_load();
     settings_set("a", "1");
@@ -700,7 +843,525 @@ static void test_subs(void) {
     CHECK(subs_parse_cues("garbage", 7, &c) == 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* HLS / TS / elementary streams                                      */
+
+static void test_hls(void) {
+    char *u = hls_resolve("https://a.com/x/y/master.m3u8?t=1", "v/1.m3u8");
+    CHECK_STR(u, "https://a.com/x/y/v/1.m3u8"); free(u);
+    u = hls_resolve("https://a.com/x/y/master.m3u8", "/abs.m3u8");
+    CHECK_STR(u, "https://a.com/abs.m3u8"); free(u);
+    u = hls_resolve("https://a.com/x/y/master.m3u8", "https://b.com/z.ts");
+    CHECK_STR(u, "https://b.com/z.ts"); free(u);
+
+    const char *master =
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\"\n1080.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\"\n720.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=854x480,CODECS=\"hvc1.1.6.L93,mp4a.40.2\"\n480h.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.42c01e,mp4a.40.2\"\n360.m3u8\n";
+    CHECK(hls_is_playlist(master) && hls_is_master(master));
+    HlsVariant *v = NULL;
+    int n = hls_parse_master(master, "https://cdn.example/show/master.m3u8", &v);
+    CHECK(n == 4);
+    if (n == 4) {
+        CHECK_STR(v[1].url, "https://cdn.example/show/720.m3u8");
+        CHECK(v[1].width == 1280 && v[1].height == 720 && v[1].bandwidth == 3000000);
+        CHECK(hls_pick_variant(v, n, 576) == 3);    /* 720p too tall, 480p is HEVC */
+        CHECK(hls_pick_variant(v, n, 720) == 1);
+        CHECK(hls_pick_variant(v, n, 240) == 3);    /* nothing that small: the smallest H.264 */
+    }
+    hls_variants_free(v, n);
+
+    const char *media =
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:10\n"
+        "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x000102030405060708090a0b0c0d0e0f\n"
+        "#EXTINF:6.0,\nseg10.ts\n#EXTINF:6.0,\nseg11.ts\n"
+        "#EXT-X-KEY:METHOD=AES-128,URI=\"https://keys.example/k2\"\n"
+        "#EXT-X-DISCONTINUITY\n#EXTINF:4.5,\nseg12.ts\n#EXT-X-ENDLIST\n";
+    CHECK(hls_is_playlist(media) && !hls_is_master(media));
+    HlsMedia m;
+    CHECK(hls_parse_media(media, "https://cdn.example/show/720.m3u8", &m) == 0);
+    CHECK(m.nseg == 3 && m.endlist && !m.fmp4 && m.media_seq == 10);
+    if (m.nseg == 3) {
+        CHECK(m.total > 16.49 && m.total < 16.51);
+        CHECK(m.seg[1].start > 5.99 && m.seg[1].start < 6.01);
+        CHECK_STR(m.seg[0].url, "https://cdn.example/show/seg10.ts");
+        CHECK(m.seg[0].key_method == HLS_KEY_AES128);
+        CHECK_STR(m.seg[0].key_url, "https://cdn.example/show/key.bin");
+        CHECK(m.seg[0].iv[1] == 1 && m.seg[0].iv[15] == 15);
+        CHECK_STR(m.seg[2].key_url, "https://keys.example/k2");
+        CHECK(m.seg[2].seq == 12 && m.seg[2].iv[15] == 12 && m.seg[2].iv[0] == 0);   /* IV = sequence number */
+        CHECK(m.seg[2].discontinuity && !m.seg[1].discontinuity);
+        CHECK(hls_segment_at(&m, 0) == 0 && hls_segment_at(&m, 7.0) == 1 && hls_segment_at(&m, 15.0) == 2);
+    }
+    hls_media_free(&m);
+    CHECK(!hls_is_playlist("<html>"));
+}
+
+static void test_aes(void) {
+    /* FIPS-197 appendix C.1 */
+    uint8_t key[16], pt[16], ct[16], out[16];
+    static const uint8_t want[16] = { 0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a };
+    for (int i = 0; i < 16; i++) { key[i] = (uint8_t)i; pt[i] = (uint8_t)(i * 0x11); }
+    uint8_t iv[16] = { 0 };
+    Aes128Cbc c;
+    aes128_cbc_init(&c, key, iv);
+    aes128_encrypt_block(c.rk, pt, ct);
+    CHECK(memcmp(ct, want, 16) == 0);
+    /* CBC with a zero IV over one block is plain AES: decrypting gives the plaintext back */
+    memcpy(out, ct, 16);
+    aes128_cbc_decrypt(&c, out, 16);
+    CHECK(memcmp(out, pt, 16) == 0);
+    /* two blocks, decrypted in two calls: the IV chains across calls */
+    uint8_t iv2[16], buf[32], plain[32];
+    for (int i = 0; i < 16; i++) iv2[i] = (uint8_t)(0xA0 + i);
+    for (int i = 0; i < 32; i++) plain[i] = (uint8_t)(i * 7 + 3);
+    uint8_t x[16];
+    for (int i = 0; i < 16; i++) x[i] = plain[i] ^ iv2[i];
+    aes128_encrypt_block(c.rk, x, buf);
+    for (int i = 0; i < 16; i++) x[i] = plain[16 + i] ^ buf[i];
+    aes128_encrypt_block(c.rk, x, buf + 16);
+    aes128_cbc_init(&c, key, iv2);
+    aes128_cbc_decrypt(&c, buf, 16);
+    aes128_cbc_decrypt(&c, buf + 16, 16);
+    CHECK(memcmp(buf, plain, 32) == 0);
+}
+
+/* tiny MPEG-TS writer for the demuxer test */
+static size_t ts_pkt(uint8_t *o, int pid, int pusi, int cc, const uint8_t *pl, size_t n) {
+    o[0] = 0x47; o[1] = (uint8_t)((pusi ? 0x40 : 0) | (pid >> 8)); o[2] = (uint8_t)pid;
+    size_t off = 4;
+    if (n < 184) {
+        o[3] = (uint8_t)(0x30 | (cc & 15));
+        size_t af = 183 - n;
+        o[4] = (uint8_t)af;
+        if (af) { o[5] = 0; memset(o + 6, 0xFF, af - 1); }
+        off = 5 + af;
+    } else {
+        o[3] = (uint8_t)(0x10 | (cc & 15));
+        n = 184;
+    }
+    memcpy(o + off, pl, n);
+    return 188;
+}
+
+static void put_pts(uint8_t *b, int64_t pts) {
+    b[0] = (uint8_t)(0x21 | ((pts >> 29) & 0x0E)); b[1] = (uint8_t)(pts >> 22);
+    b[2] = (uint8_t)(((pts >> 14) & 0xFE) | 1); b[3] = (uint8_t)(pts >> 7); b[4] = (uint8_t)(((pts << 1) & 0xFE) | 1);
+}
+
+static struct { int nv, na, track; int64_t vpts[4], apts[4]; size_t vlen[4], alen[4]; uint8_t v0; } g_ts;
+
+static void ts_cb(void *ud, int is_video, int track, int64_t pts, int64_t dts, const uint8_t *data, size_t len) {
+    (void)ud; (void)dts;
+    if (is_video && g_ts.nv < 4) { if (!g_ts.nv) g_ts.v0 = data[4]; g_ts.vpts[g_ts.nv] = pts; g_ts.vlen[g_ts.nv++] = len; }
+    if (!is_video && g_ts.na < 4) { g_ts.track = track; g_ts.apts[g_ts.na] = pts; g_ts.alen[g_ts.na++] = len; }
+}
+
+static void test_ts(void) {
+    uint8_t ts[188 * 8], pl[184];
+    size_t n = 0;
+    /* PAT: program 1 -> PMT on PID 0x1000 */
+    static const uint8_t pat[] = { 0, 0x00, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0x00, 0, 0, 0, 0 };
+    n += ts_pkt(ts + n, 0, 1, 0, pat, sizeof pat);
+    /* PMT: H.264 on 0x100, AAC on 0x101 (English) */
+    static const uint8_t pmt[] = { 0, 0x02, 0xB0, 29, 0, 1, 0xC1, 0, 0, 0xE1, 0x00, 0xF0, 0,
+                                   0x1B, 0xE1, 0x00, 0xF0, 0,
+                                   0x0F, 0xE1, 0x01, 0xF0, 6, 0x0A, 4, 'e', 'n', 'g', 0,
+                                   0, 0, 0, 0 };
+    n += ts_pkt(ts + n, 0x1000, 1, 0, pmt, sizeof pmt);
+    /* video PES (unbounded) split over two packets, PTS 90000 */
+    memset(pl, 0xAB, sizeof pl);
+    static const uint8_t vh[] = { 0, 0, 1, 0xE0, 0, 0, 0x80, 0x80, 5 };
+    memcpy(pl, vh, sizeof vh);
+    put_pts(pl + 9, 90000);
+    pl[14] = 0; pl[15] = 0; pl[16] = 0; pl[17] = 1; pl[18] = 0x09;   /* access unit delimiter */
+    n += ts_pkt(ts + n, 0x100, 1, 0, pl, 184);
+    memset(pl, 0xCD, sizeof pl);
+    n += ts_pkt(ts + n, 0x100, 0, 1, pl, 100);
+    /* audio PES with a known length: 7-byte ADTS-ish payload, PTS 93000 */
+    uint8_t ap[21] = { 0, 0, 1, 0xC0, 0, 15, 0x80, 0x80, 5 };
+    put_pts(ap + 9, 93000);
+    memset(ap + 14, 0x5A, 7);
+    n += ts_pkt(ts + n, 0x101, 1, 0, ap, sizeof ap);
+    /* second video PES ends the first; PTS near the 33-bit wrap */
+    memset(pl, 0xEE, sizeof pl);
+    memcpy(pl, vh, sizeof vh);
+    put_pts(pl + 9, (1LL << 33) - 1000);
+    n += ts_pkt(ts + n, 0x100, 1, 2, pl, 60);
+
+    CHECK(ts_probe(ts, n));
+    CHECK(!ts_probe((const uint8_t *)"#EXTM3U\n#EXTINF:1,\nhello.ts\n", 27));
+
+    memset(&g_ts, 0, sizeof g_ts);
+    TsDemux d;
+    ts_init(&d, ts_cb, NULL);
+    for (size_t i = 0; i < n; i += 7) ts_feed(&d, ts + i, n - i < 7 ? n - i : 7);   /* odd chunk sizes */
+    ts_flush(&d);
+    CHECK(d.have_pmt && d.video.kind == TS_ES_H264 && d.naudio == 1 && d.audio[0].kind == TS_ES_AAC);
+    CHECK(!strcmp(d.audio[0].lang, "eng"));
+    CHECK(g_ts.nv == 2 && g_ts.na == 1);
+    CHECK(g_ts.vpts[0] == 90000 && g_ts.vlen[0] == 184 - 14 + 100 && g_ts.v0 == 0x09);
+    CHECK(g_ts.vpts[1] == (1LL << 33) - 1000 && g_ts.vlen[1] == 60 - 14);
+    CHECK(g_ts.apts[0] == 93000 && g_ts.alen[0] == 7 && g_ts.track == 0);
+    ts_free(&d);
+
+    /* A continuity gap must discard the unfinished PES even when the next packet starts a PES. */
+    memset(&g_ts, 0, sizeof g_ts);
+    ts_init(&d, ts_cb, NULL);
+    n = 0;
+    n += ts_pkt(ts + n, 0, 1, 0, pat, sizeof pat);
+    n += ts_pkt(ts + n, 0x1000, 1, 0, pmt, sizeof pmt);
+    const uint8_t markers[] = { 0xA1, 0xB2, 0xC3 };
+    const int counters[] = { 0, 2, 3 };
+    for (int i = 0; i < 3; i++) {
+        memset(pl, 0xFF, sizeof pl);
+        memcpy(pl, vh, sizeof vh);
+        put_pts(pl + 9, (int64_t)i * 90000);
+        pl[14] = 0; pl[15] = 0; pl[16] = 1; pl[17] = 0x65; pl[18] = markers[i];
+        n += ts_pkt(ts + n, 0x100, 1, counters[i], pl, 19);
+    }
+    ts_feed(&d, ts, n);
+    CHECK(g_ts.nv == 1 && g_ts.v0 == 0xB2);
+    ts_free(&d);
+
+    CHECK(ts_diff(1000, (1LL << 33) - 1000) == 2000);    /* across the wrap */
+    CHECK(ts_diff(5000, 2000) == 3000 && ts_diff(2000, 5000) == -3000);
+}
+
+/* bit writer for building an SPS */
+typedef struct { uint8_t b[64]; int bit; } BitW;
+static void bw_u(BitW *w, unsigned v, int k) { while (k--) { if ((v >> k) & 1) w->b[w->bit >> 3] |= (uint8_t)(0x80 >> (w->bit & 7)); w->bit++; } }
+static void bw_ue(BitW *w, unsigned v) { unsigned x = v + 1; int len = 0; while ((x >> len) > 1) len++; bw_u(w, 0, len); bw_u(w, x, len + 1); }
+
+static size_t make_sps(uint8_t *out, int profile, unsigned wmb, unsigned hmu, unsigned crop_bottom) {
+    BitW w; memset(&w, 0, sizeof w);
+    bw_u(&w, 0x67, 8); bw_u(&w, (unsigned)profile, 8); bw_u(&w, 0, 8); bw_u(&w, 31, 8);
+    bw_ue(&w, 0);                                   /* sps id */
+    if (profile == 100) { bw_ue(&w, 1); bw_ue(&w, 0); bw_ue(&w, 0); bw_u(&w, 0, 1); bw_u(&w, 0, 1); }
+    bw_ue(&w, 0);                                   /* log2_max_frame_num - 4 */
+    bw_ue(&w, 2);                                   /* poc type 2 */
+    bw_ue(&w, 3);                                   /* ref frames */
+    bw_u(&w, 0, 1);
+    bw_ue(&w, wmb - 1); bw_ue(&w, hmu - 1);
+    bw_u(&w, 1, 1); bw_u(&w, 1, 1);                 /* frame_mbs_only, direct_8x8 */
+    if (crop_bottom) { bw_u(&w, 1, 1); bw_ue(&w, 0); bw_ue(&w, 0); bw_ue(&w, 0); bw_ue(&w, crop_bottom); }
+    else bw_u(&w, 0, 1);
+    bw_u(&w, 0, 1); bw_u(&w, 1, 1);                 /* no VUI, stop bit */
+    size_t n = (size_t)(w.bit + 7) / 8;
+    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 1;
+    memcpy(out + 4, w.b, n);
+    return n + 4;
+}
+
+static void test_es(void) {
+    uint8_t buf[80];
+    H264Sps s;
+    size_t n = make_sps(buf, 66, 80, 45, 0);
+    CHECK(h264_find_sps(buf, n, &s) == 0);
+    CHECK(s.width == 1280 && s.height == 720 && s.profile == 66 && s.ref_frames == 3 && s.bit_depth == 8);
+    n = make_sps(buf, 100, 120, 68, 4);                 /* 1920x1088 cropped by 8 lines */
+    CHECK(h264_find_sps(buf, n, &s) == 0);
+    CHECK(s.width == 1920 && s.height == 1080 && s.coded_h == 1088 && s.profile == 100 && s.chroma == 1);
+    uint8_t idr[] = { 0, 0, 0, 1, 0x09, 0xF0, 0, 0, 1, 0x65, 0x88, 0x84 };
+    uint8_t non[] = { 0, 0, 0, 1, 0x09, 0xF0, 0, 0, 1, 0x41, 0x9A, 0x02 };
+    CHECK(h264_has_idr(idr, sizeof idr) && !h264_has_idr(non, sizeof non));
+    CHECK(h264_find_sps(non, sizeof non, &s) < 0);
+
+    static const uint8_t adts[] = { 0xFF, 0xF1, 0x50, 0x80, 0x0C, 0x9F, 0xFC };
+    AdtsHeader a;
+    CHECK(adts_parse(adts, sizeof adts, &a) == 0);
+    CHECK(a.object_type == 2 && a.sample_rate == 44100 && a.channels == 2 && a.frame_len == 100 && a.header_len == 7);
+    CHECK(adts_parse((const uint8_t *)"ID3\x03\x00\x00\x00", 7, &a) < 0);
+
+    static const uint8_t mp3[] = { 0xFF, 0xFB, 0x90, 0x64 };
+    MpaHeader m;
+    CHECK(mpa_parse(mp3, sizeof mp3, &m) == 0);
+    CHECK(m.version == 1 && m.bitrate == 128000 && m.sample_rate == 44100 && m.channels == 2 && m.frame_len == 417 && m.samples == 1152);
+}
+
+static void test_hls_compat(void) {
+    int q = -1;
+    CHECK(stream_compat("1080p https://x.example/master.m3u8", 0, &q) == COMPAT_LIKELY && q == 0);
+    CHECK(stream_compat("HEVC https://x.example/master.m3u8", 0, &q) == COMPAT_UNLIKELY);
+    CHECK(stream_compat("720p https://x.example/live/ch1.ts", 0, &q) == COMPAT_LIKELY);
+    CHECK(stream_compat("Movie 1080p x265 https://x.example/a.mkv", 0, &q) == COMPAT_UNLIKELY);
+    CHECK(stream_compat("Movie 720p https://x.example/a.mp4", 0, &q) == COMPAT_UNKNOWN);
+    CHECK(stream_compat("Movie 720p H.264 https://x.example/a.mp4", 0, &q) == COMPAT_LIKELY);
+}
+
+static void test_download_hints(void) {
+    const char *json = "{\"streams\":["
+        "{\"url\":\"https://x.example/allowed.mp4\",\"behaviorHints\":{\"downloadable\":true,\"filename\":\"allowed.mp4\"}},"
+        "{\"url\":\"https://x.example/ordinary.mp4\"},"
+        "{\"url\":\"https://x.example/legacy.mp4\",\"downloadable\":true}]}";
+    StreamList list;
+    CHECK(streams_parse(&list, "fixture", json, (unsigned long)strlen(json)) == 0);
+    CHECK(list.count == 3);
+    CHECK(list.items[0].downloadable && strcmp(list.items[0].filename, "allowed.mp4") == 0);
+    CHECK(!list.items[1].downloadable);
+    CHECK(list.items[2].downloadable);
+    streamlist_free(&list);
+}
+
+/* ---- fMP4: a tiny init segment (H.264 + AAC) and one fragment */
+typedef struct { uint8_t b[2048]; size_t n; } MB;
+static void mb_u8(MB *m, unsigned v) { m->b[m->n++] = (uint8_t)v; }
+static void mb_u16(MB *m, unsigned v) { mb_u8(m, v >> 8); mb_u8(m, v); }
+static void mb_u32(MB *m, uint32_t v) { mb_u16(m, v >> 16); mb_u16(m, v & 0xFFFF); }
+static void mb_raw(MB *m, const void *p, size_t n) { memcpy(m->b + m->n, p, n); m->n += n; }
+static size_t mb_open(MB *m, const char *type) { size_t at = m->n; mb_u32(m, 0); mb_raw(m, type, 4); return at; }
+static void mb_close(MB *m, size_t at) { uint32_t sz = (uint32_t)(m->n - at); m->b[at] = (uint8_t)(sz >> 24); m->b[at + 1] = (uint8_t)(sz >> 16); m->b[at + 2] = (uint8_t)(sz >> 8); m->b[at + 3] = (uint8_t)sz; }
+static void mb_zero(MB *m, size_t n) { memset(m->b + m->n, 0, n); m->n += n; }
+
+static void mb_trak(MB *m, uint32_t id, int video, uint32_t timescale) {
+    size_t trak = mb_open(m, "trak");
+    size_t tkhd = mb_open(m, "tkhd"); mb_u32(m, 0); mb_u32(m, 0); mb_u32(m, 0); mb_u32(m, id); mb_zero(m, 64); mb_close(m, tkhd);
+    size_t mdia = mb_open(m, "mdia");
+    size_t mdhd = mb_open(m, "mdhd"); mb_u32(m, 0); mb_u32(m, 0); mb_u32(m, 0); mb_u32(m, timescale); mb_u32(m, 0);
+    mb_u16(m, ((('e' - 0x60) << 10) | (('n' - 0x60) << 5) | ('g' - 0x60))); mb_u16(m, 0); mb_close(m, mdhd);
+    size_t hdlr = mb_open(m, "hdlr"); mb_u32(m, 0); mb_u32(m, 0); mb_raw(m, video ? "vide" : "soun", 4); mb_zero(m, 13); mb_close(m, hdlr);
+    size_t minf = mb_open(m, "minf"), stbl = mb_open(m, "stbl"), stsd = mb_open(m, "stsd");
+    mb_u32(m, 0); mb_u32(m, 1);
+    if (video) {
+        size_t avc1 = mb_open(m, "avc1");
+        mb_zero(m, 6); mb_u16(m, 1); mb_zero(m, 16); mb_u16(m, 640); mb_u16(m, 360); mb_zero(m, 50);
+        size_t avcc = mb_open(m, "avcC");
+        static const uint8_t sps[] = { 0x67, 0x42, 0xC0, 0x1E, 0xDA }, pps[] = { 0x68, 0xCE, 0x3C, 0x80 };
+        mb_u8(m, 1); mb_u8(m, 0x42); mb_u8(m, 0xC0); mb_u8(m, 0x1E); mb_u8(m, 0xFF); mb_u8(m, 0xE1);
+        mb_u16(m, sizeof sps); mb_raw(m, sps, sizeof sps); mb_u8(m, 1); mb_u16(m, sizeof pps); mb_raw(m, pps, sizeof pps);
+        mb_close(m, avcc);
+        mb_close(m, avc1);
+    } else {
+        size_t mp4a = mb_open(m, "mp4a");
+        mb_zero(m, 6); mb_u16(m, 1); mb_zero(m, 8); mb_u16(m, 2); mb_u16(m, 16); mb_u32(m, 0); mb_u32(m, 48000u << 16);
+        size_t esds = mb_open(m, "esds"); mb_u32(m, 0);
+        /* ES_Descriptor > DecoderConfig (AAC) > AudioSpecificConfig: LC, 48 kHz, stereo */
+        static const uint8_t d[] = { 0x03, 25, 0, 1, 0, 0x04, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 2, 0x11, 0x90, 0x06, 1, 2 };
+        mb_raw(m, d, sizeof d);
+        mb_close(m, esds);
+        mb_close(m, mp4a);
+    }
+    mb_close(m, stsd); mb_close(m, stbl); mb_close(m, minf); mb_close(m, mdia); mb_close(m, trak);
+}
+
+static struct { int nv, na, keys; int64_t vpts[4], apts[4]; size_t vlen[4], alen[4]; uint8_t v[64], a[16]; } g_f;
+static void fmp4_cb(void *ud, int track, int64_t pts, int64_t dts, const uint8_t *d, size_t n, int key) {
+    const Fmp4Init *in = ud;
+    (void)dts;
+    if (in->trk[track].video == 1 && g_f.nv < 4) { if (!g_f.nv) memcpy(g_f.v, d, n < 64 ? n : 64); g_f.vpts[g_f.nv] = pts; g_f.vlen[g_f.nv++] = n; g_f.keys += key; }
+    if (in->trk[track].video == 0 && g_f.na < 4) { if (!g_f.na) memcpy(g_f.a, d, n < 16 ? n : 16); g_f.apts[g_f.na] = pts; g_f.alen[g_f.na++] = n; }
+}
+
+static void test_fmp4(void) {
+    const uint8_t mp4_header[] = { 0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0 };
+    const char *error_page = "<html>Access denied</html>";
+    CHECK(fmp4_can_open_file(mp4_header, sizeof mp4_header, 10000));
+    CHECK(!fmp4_can_open_file(mp4_header, 8, 10000));
+    CHECK(!fmp4_can_open_file((const uint8_t *)error_page, strlen(error_page), strlen(error_page)));
+
+    MB m = { .n = 0 };
+    size_t ftyp = mb_open(&m, "ftyp"); mb_raw(&m, "iso6", 4); mb_u32(&m, 0); mb_close(&m, ftyp);
+    size_t moov = mb_open(&m, "moov");
+    mb_trak(&m, 1, 1, 90000);
+    mb_trak(&m, 2, 0, 48000);
+    size_t mvex = mb_open(&m, "mvex");
+    size_t trex = mb_open(&m, "trex"); mb_u32(&m, 0); mb_u32(&m, 2); mb_u32(&m, 1); mb_u32(&m, 1024); mb_u32(&m, 0); mb_u32(&m, 0); mb_close(&m, trex);
+    mb_close(&m, mvex);
+    mb_close(&m, moov);
+    CHECK(fmp4_is_mp4(m.b, m.n));
+    Fmp4Init in;
+    CHECK(fmp4_parse_init(&in, m.b, m.n) == 0);
+    CHECK(in.ntrk == 2);
+    if (in.ntrk == 2) {
+        CHECK(in.trk[0].video == 1 && in.trk[0].kind == TS_ES_H264 && in.trk[0].nal_len == 4 && in.trk[0].width == 640 && in.trk[0].height == 360);
+        CHECK(in.trk[0].nps == 4 + 5 + 4 + 4 && !strcmp(in.trk[0].lang, "eng"));
+        CHECK(in.trk[1].video == 0 && in.trk[1].kind == TS_ES_AAC && in.trk[1].aot == 2 && in.trk[1].sr_index == 3 && in.trk[1].channels == 2);
+        CHECK(in.trk[1].timescale == 48000 && in.trk[1].def_dur == 1024);
+    }
+
+    /* fragment: video (2 samples, the first a keyframe; tfdt 900000 = 10 s; cto 3000) + audio (2 frames) */
+    MB f = { .n = 0 };
+    size_t moof = mb_open(&f, "moof");
+    size_t traf = mb_open(&f, "traf");
+    size_t tfhd = mb_open(&f, "tfhd"); mb_u32(&f, 0x020000); mb_u32(&f, 1); mb_close(&f, tfhd);
+    size_t tfdt = mb_open(&f, "tfdt"); mb_u32(&f, 0x01000000); mb_u32(&f, 0); mb_u32(&f, 900000); mb_close(&f, tfdt);
+    size_t trun = mb_open(&f, "trun"); mb_u32(&f, 0x000F01); mb_u32(&f, 2);
+    size_t vofs = f.n; mb_u32(&f, 0);
+    mb_u32(&f, 3000); mb_u32(&f, 9); mb_u32(&f, 0x02000000); mb_u32(&f, 3000);
+    mb_u32(&f, 3000); mb_u32(&f, 7); mb_u32(&f, 0x01010000); mb_u32(&f, 3000);
+    mb_close(&f, trun); mb_close(&f, traf);
+    size_t traf2 = mb_open(&f, "traf");
+    size_t tfhd2 = mb_open(&f, "tfhd"); mb_u32(&f, 0x020000); mb_u32(&f, 2); mb_close(&f, tfhd2);
+    size_t tfdt2 = mb_open(&f, "tfdt"); mb_u32(&f, 0); mb_u32(&f, 480000); mb_close(&f, tfdt2);
+    size_t trun2 = mb_open(&f, "trun"); mb_u32(&f, 0x000201); mb_u32(&f, 2);
+    size_t aofs = f.n; mb_u32(&f, 0);
+    mb_u32(&f, 6); mb_u32(&f, 5);
+    mb_close(&f, trun2); mb_close(&f, traf2);
+    mb_close(&f, moof);
+    size_t mdat = mb_open(&f, "mdat");
+    size_t vdata = f.n;
+    static const uint8_t s1[9] = { 0, 0, 0, 5, 0x65, 0x88, 0x84, 0x00, 0x33 }, s2[7] = { 0, 0, 0, 3, 0x41, 0x9A, 0x02 };
+    mb_raw(&f, s1, 9); mb_raw(&f, s2, 7);
+    size_t adata = f.n;
+    mb_raw(&f, "\x21\x10\x05\x00\xA0\x20\x10\x05\x00\xA0\x20", 11);
+    mb_close(&f, mdat);
+    uint32_t vo = (uint32_t)(vdata - moof), ao = (uint32_t)(adata - moof);
+    f.b[vofs] = (uint8_t)(vo >> 24); f.b[vofs + 1] = (uint8_t)(vo >> 16); f.b[vofs + 2] = (uint8_t)(vo >> 8); f.b[vofs + 3] = (uint8_t)vo;
+    f.b[aofs] = (uint8_t)(ao >> 24); f.b[aofs + 1] = (uint8_t)(ao >> 16); f.b[aofs + 2] = (uint8_t)(ao >> 8); f.b[aofs + 3] = (uint8_t)ao;
+
+    memset(&g_f, 0, sizeof g_f);
+    CHECK(fmp4_parse_segment(&in, f.b, f.n, fmp4_cb, &in) == 4);
+    CHECK(g_f.nv == 2 && g_f.na == 2 && g_f.keys == 1);
+    CHECK(g_f.vpts[0] == 903000 && g_f.vpts[1] == 906000);
+    /* keyframe: SPS + PPS in front, then the slice with a start code */
+    CHECK(g_f.vlen[0] == in.trk[0].nps + 4 + 5 && !memcmp(g_f.v, "\0\0\0\1\x67", 5));
+    CHECK(!memcmp(g_f.v + in.trk[0].nps, "\0\0\0\1\x65\x88", 6));
+    CHECK(g_f.vlen[1] == 4 + 3);
+    CHECK(g_f.apts[0] == 900000 && g_f.apts[1] == 900000 + 1024 * 90000 / 48000);
+    AdtsHeader ah;
+    CHECK(g_f.alen[0] == 6 + 7 && adts_parse(g_f.a, g_f.alen[0], &ah) == 0 && ah.sample_rate == 48000 && ah.channels == 2 && ah.frame_len == 13);
+    fmp4_init_free(&in);
+}
+
+static void test_hls_abr(void) {
+    const char *master =
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\"\n1080.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.4d401e,mp4a.40.2\"\n360.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\"\n720.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=854x480,CODECS=\"avc1.4d401e,mp4a.40.2\"\n480.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS=\"hvc1.1.6.L120,mp4a.40.2\"\nhevc.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS=\"mp4a.40.2\"\naudio.m3u8\n";
+    HlsVariant *v = NULL;
+    int n = hls_parse_master(master, "http://h/m.m3u8", &v);
+    CHECK(n == 6);
+    int start = hls_pick_variant(v, n, 720);
+    CHECK(start >= 0 && v[start].height == 720);
+    int idx[16];
+    int k = hls_abr_candidates(v, n, start, idx, 16);
+    CHECK(k == 4);   /* no HEVC, no audio-only */
+    CHECK(k == 4 && v[idx[0]].height == 360 && v[idx[3]].height == 1080);
+    int votes = 0, target = -1;
+    for (int i = 0; i < 4; i++) CHECK(!hls_upgrade_ready(&votes, &target, 2, 1, 1));
+    CHECK(!hls_upgrade_ready(&votes, &target, 2, 1, 0) && !votes);
+    CHECK(!hls_upgrade_ready(&votes, &target, 2, 1, 1));
+    for (int i = 0; i < 4; i++) CHECK(!hls_upgrade_ready(&votes, &target, 1, 1, 1));
+    CHECK(hls_upgrade_ready(&votes, &target, 1, 1, 1));
+    /* automatic start: up to 720p, under 2 Mbit/s */
+    int a = hls_abr_pick(v, idx, k, 720, 2000);
+    CHECK(a >= 0 && v[a].height == 480);
+    /* plenty of speed: still no taller than 720p */
+    a = hls_abr_pick(v, idx, k, 720, 50000);
+    CHECK(a >= 0 && v[a].height == 720);
+    /* slow: the lowest */
+    a = hls_abr_pick(v, idx, k, 720, 300);
+    CHECK(a >= 0 && v[a].height == 360);
+    CHECK(hls_abr_limit(idx, k, idx[3], 1) == idx[1]);
+    CHECK(hls_abr_limit(idx, k, idx[0], 1) == idx[0]);
+    CHECK(hls_abr_limit(idx, k, idx[3], -1) == idx[3]);
+    /* fixed 1080p */
+    a = hls_pick_variant(v, n, 1080);
+    CHECK(a >= 0 && v[a].height == 1080 && strstr(v[a].codecs, "avc1"));
+    hls_variants_free(v, n);
+}
+
+static void test_hls_alt(void) {
+    const char *master =
+        "#EXTM3U\n"
+        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"a/en.m3u8\"\n"
+        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",LANGUAGE=\"fr-FR\",NAME=\"Fran\xC3\xA7" "ais\",URI=\"a/fr.m3u8\"\n"
+        "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"English\",URI=\"s/en.m3u8\"\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=150000,CODECS=\"mp4a.40.2\",AUDIO=\"aac\"\naudio-only.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,ec-3\"\nv720ec3.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"aac\"\nv720.m3u8\n";
+    HlsRendition *r = NULL;
+    int n = hls_parse_audio(master, "https://x.example/m/master.m3u8", &r);
+    CHECK(n == 2);
+    if (n == 2) {
+        CHECK_STR(r[0].uri, "https://x.example/m/a/en.m3u8");
+        CHECK(r[0].is_default && !r[1].is_default && !strcmp(r[1].lang, "fr-FR") && !strcmp(r[0].group, "aac"));
+    }
+    hls_renditions_free(r, n);
+    HlsVariant *v = NULL;
+    int nv = hls_parse_master(master, "https://x.example/m/master.m3u8", &v);
+    CHECK(nv == 3);
+    CHECK(hls_pick_variant(v, nv, 576) == 2);   /* not audio-only, not E-AC-3: the 720p fallback */
+    hls_variants_free(v, nv);
+
+    const char *media = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"720@0\"\n#EXTINF:4,\nseg1.m4s\n#EXTINF:4,\nseg2.m4s\n#EXT-X-ENDLIST\n";
+    HlsMedia hm;
+    CHECK(hls_parse_media(media, "https://x.example/m/v720.m3u8", &hm) == 0);
+    CHECK(hm.fmp4 && hm.nseg == 2);
+    if (hm.nseg == 2) {
+        CHECK_STR(hm.seg[1].map_url, "https://x.example/m/init.mp4");
+        CHECK(hm.seg[1].map_len == 720 && hm.seg[1].map_off == 0);
+    }
+    hls_media_free(&hm);
+}
+
+static void test_dash(void) {
+    const char *manifest =
+        "<?xml version=\"1.0\"?><MPD mediaPresentationDuration=\"PT4S\">"
+        "<Period><AdaptationSet mimeType=\"video/mp4\">"
+        "<Representation id=\"single\" codecs=\"avc1\"><BaseURL>media.mp4</BaseURL>"
+        "<SegmentList timescale=\"1\" duration=\"2\"><Initialization range=\"0-99\"/>"
+        "<SegmentURL mediaRange=\"100-199\"/><SegmentURL mediaRange=\"200-299\"/>"
+        "</SegmentList></Representation></AdaptationSet></Period></MPD>";
+    CHECK(dash_looks_mpd(manifest, strlen(manifest)));
+    CHECK(!dash_looks_mpd("<MPDF", 5));
+    DashMpd *mpd = dash_parse(manifest, strlen(manifest), "https://test.example/dir/file.mpd", 0);
+    CHECK(mpd && mpd->nreps == 1 && mpd->duration == 4);
+    if (mpd && mpd->nreps == 1) {
+        DashSeg *segments = NULL;
+        int n = dash_segments(mpd, &mpd->reps[0], 0, &segments);
+        CHECK(n == 2);
+        if (n == 2) {
+            CHECK_STR(segments[1].url, "https://test.example/dir/media.mp4");
+            CHECK(segments[1].t == 2 && segments[1].r0 == 200 && segments[1].r1 == 299);
+        }
+        dash_segs_free(segments, n);
+        DashSeg init = dash_init_seg(&mpd->reps[0]);
+        CHECK_STR(init.url, "https://test.example/dir/media.mp4");
+        CHECK(init.r0 == 0 && init.r1 == 99);
+        free(init.url);
+    }
+    dash_free(mpd);
+
+    uint8_t sidx[] = {
+        0, 0, 0, 44, 's', 'i', 'd', 'x',
+        0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 100,
+        0, 0, 0, 50, 0, 0, 0, 4, 0, 0, 0, 1,
+        0, 0, 0, 80, 0, 0, 0, 200, 0, 0, 0, 0
+    };
+    Fmp4Ref *ref;
+    int nrefs = fmp4_parse_sidx(sidx, sizeof sidx, 100, &ref);
+    CHECK(nrefs == 1);
+    if (nrefs == 1) CHECK(ref[0].offset == 148 && ref[0].size == 80 && ref[0].start == 0.5 && ref[0].duration == 2);
+    free(ref);
+    sidx[32] = 0x80;
+    CHECK(fmp4_parse_sidx(sidx, sizeof sidx, 100, &ref) < 0 && !ref);
+}
+
+static void test_log_history(void) {
+    for (int i = 0; i < 5; i++) {
+        vn_plog_reset();
+        vn_plog("attempt-%d", i);
+    }
+    const char *files[] = { DATA_DIR "/playback.log", DATA_DIR "/playback-1.log",
+                            DATA_DIR "/playback-2.log", DATA_DIR "/playback-3.log" };
+    for (int i = 0; i < 4; i++) {
+        char *log = file_read_all(files[i], NULL);
+        char marker[32];
+        snprintf(marker, sizeof marker, "attempt-%d", 4 - i);
+        CHECK(log && strstr(log, marker));
+        free(log);
+    }
+}
+
 int main(void) {
+    test_log_history();
     printf("json\n");      test_json();
     printf("urls\n");      test_urls();
     printf("addon\n");     test_manifest_catalog_meta();
@@ -712,6 +1373,13 @@ int main(void) {
     printf("store-sync\n"); test_store_sync();
     printf("audio\n");     test_audio_boost();
     printf("reader\n");    test_reader();
+    printf("hls\n");       test_hls(); test_hls_compat(); test_hls_alt(); test_hls_abr();
+    test_download_hints();
+    printf("dash\n");      test_dash();
+    printf("fmp4\n");      test_fmp4();
+    printf("aes\n");       test_aes();
+    printf("ts\n");        test_ts();
+    printf("es\n");        test_es();
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

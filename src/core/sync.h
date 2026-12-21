@@ -12,6 +12,7 @@
 #define NUVIO_API_KEY  "sb_publishable_1Clq8rlTVACkdcZuqr6_AD__xUUC_EN"
 
 typedef struct {
+    char *backend_url, *publishable_key;
     char *access_token;
     char *refresh_token;
     char *email;
@@ -26,6 +27,7 @@ void session_clear(Session *s);
 int session_valid(const Session *s);
 
 /* Error text for the UI is written to err. Return 0 on success. */
+int api_discover_server(const char *address, Session *out, char *err, int errlen);
 int api_sign_in(const char *email, const char *password, int create_account, Session *out,
                 char *err, int errlen);
 int api_refresh(Session *s, char *err, int errlen);
@@ -34,10 +36,34 @@ void api_sign_out(Session *s);
 typedef struct {
     int index;
     char *name;
-    char *color;
+    char *color;              /* avatar_color_hex */
+    char *avatar_url;         /* picture, resolved through the avatar catalog; NULL = initial on colour */
+    char *avatar_bg;          /* the catalog's background colour for the picture, or NULL */
+    char *avatar_id;
+    char *background_id;
+    char *background_url;
+    int uses_primary_addons;  /* this profile shares profile 1's add-ons */
+    int uses_primary_plugins;
+    int pin_enabled;
 } ApiProfile;
 int api_pull_profiles(Session *s, ApiProfile **out, int *count);
+int api_push_profiles(Session *s, const ApiProfile *profiles, int count);
+int api_delete_profile(Session *s, int profile_id);
 void api_profiles_free(ApiProfile *p, int n);
+
+typedef struct {
+    char *id;
+    char *name;
+    char *url;
+    char *background_id;
+    char *background_url;
+    char *background_color;
+} ApiAvatar;
+int api_pull_avatar_catalog(Session *s, ApiAvatar **out, int *count);
+void api_avatars_free(ApiAvatar *avatars, int count);
+int api_verify_profile_pin(Session *s, int profile_id, const char *pin);
+int api_set_profile_pin(Session *s, int profile_id, const char *pin, const char *current_pin);
+int api_clear_profile_pin(Session *s, int profile_id);
 
 typedef struct {
     char *url;
@@ -53,6 +79,8 @@ typedef struct {
     char *content_id, *content_type, *video_id;
     int season, episode;   /* -1 when absent */
     uint64_t position, duration, last_watched;
+    int removed;
+    uint64_t event_id;
 } ApiProgress;
 int api_pull_progress(Session *s, ApiProgress **out, int *count);
 int api_push_progress(Session *s, const ApiProgress *entries, int count);
@@ -82,12 +110,20 @@ void api_library_free(ApiLibraryItem *l, int n);
 typedef struct {
     char *content_id, *content_type;
     int season, episode;   /* -1 when absent */
+    int removed;
+    uint64_t event_id;
+    char *title;
 } ApiWatched;
+int api_push_watched(Session *s, const WatchedChange *changes, int count, int watched);
+int api_watch_cursor(Session *s, int history, uint64_t *cursor);
+int api_pull_progress_delta(Session *s, uint64_t since, ApiProgress **out, int *count);
+int api_pull_watched_delta(Session *s, uint64_t since, ApiWatched **out, int *count);
 int api_pull_watched(Session *s, ApiWatched **out, int *count);
 void api_watched_free(ApiWatched *w, int n);
 
 /* Exposed for tests */
 /* Collections: the profile's whole collections array as JSON text ("[]" when none). */
+char *api_pull_tv_home(Session *s);
 int api_pull_collections(Session *s, char **json_out);
 int api_push_collections(Session *s, const char *json_array);   /* full replace */
 

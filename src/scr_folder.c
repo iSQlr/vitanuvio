@@ -60,6 +60,8 @@ typedef struct {
     int n, cap;
     int pending, gen;
     AsGrid grid;
+    char type[24];          /* type tab: "" all */
+    int zone;               /* 0 tabs, 1 grid */
 } Folder;
 
 typedef struct {
@@ -147,7 +149,7 @@ static void load(Folder *f) {
         if (!folder_source(fo, s, &aid, &type, &cat)) continue;
         for (int a = 0; a < g_naddons; a++) {
             Addon *ad = g_addons[a];
-            if (!ad->loaded || !ad->id || strcmp(ad->id, aid)) continue;
+            if (!ad->enabled || !ad->loaded || !ad->id || strcmp(ad->id, aid)) continue;
             FJob *j = calloc(1, sizeof(FJob));
             if (!j) break;
             j->f = f;
@@ -157,10 +159,39 @@ static void load(Folder *f) {
             j->id = xstrdup(cat);
             f->pending++;
             vn_screen_retain(&f->base);
-            jobs_submit(fjob_work, fjob_done, j);
+            jobs_submit_urgent(fjob_work, fjob_done, j);   /* ahead of poster downloads */
             break;
         }
     }
+}
+
+/* type tabs, as in the Nuvio app: All, Movies, Series, then any other type in the folder */
+#define MAX_FTYPES 8
+static int folder_types(Folder *f, const char **out, int *counts) {
+    static const char *const PREF[] = { "movie", "series" };
+    int n = 0;
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < f->n; i++)
+            if (f->items[i].type && !strcmp(f->items[i].type, PREF[k])) { out[n++] = PREF[k]; break; }
+    for (int i = 0; i < f->n && n < MAX_FTYPES; i++) {
+        const char *t = f->items[i].type;
+        if (!t || !*t) continue;
+        int dup = 0;
+        for (int k = 0; k < n; k++) if (!strcmp(out[k], t)) dup = 1;
+        if (!dup) out[n++] = t;
+    }
+    counts[0] = f->n;
+    for (int k = 0; k < n; k++) {
+        counts[k + 1] = 0;
+        for (int i = 0; i < f->n; i++) if (f->items[i].type && !strcmp(f->items[i].type, out[k])) counts[k + 1]++;
+    }
+    return n;
+}
+
+static void folder_set_type(Folder *f, const char *t) {
+    if (!strcmp(f->type, t ? t : "")) return;
+    snprintf(f->type, sizeof f->type, "%s", t ? t : "");
+    memset(&f->grid, 0, sizeof f->grid);
 }
 
 static void folder_frame(VnScreen *s) {
@@ -169,9 +200,66 @@ static void folder_frame(VnScreen *s) {
     as_backdrop();
     vn_back_title(as_frame_top(), f->title, f->coll_title);
     AsRect body = as_frame_body();
+    const int cols = 7;
+
+    const char *types[MAX_FTYPES];
+    int counts[MAX_FTYPES + 1];
+    int nt = folder_types(f, types, counts);
+    int cur = 0;
+    for (int k = 0; k < nt; k++) if (!strcmp(types[k], f->type)) cur = k + 1;
+    if (f->type[0] && !cur && !f->pending) f->type[0] = 0;   /* that type is gone */
+    bool tabs = nt > 1;
+    if (!tabs) f->zone = 1;
+
+    if (input && tabs) {
+        int nc = cur;
+        if (as_pressed(AS_TRIANGLE)) nc = (cur + 1) % (nt + 1);
+        if (f->zone == 0) {
+            if (as_nav(AS_LEFT) && cur > 0) nc = cur - 1;
+            if (as_nav(AS_RIGHT) && cur < nt) nc = cur + 1;
+            if (as_nav(AS_DOWN) || as_pressed(AS_CONFIRM)) { f->zone = 1; as_input_consume(); }
+            input = false;
+        } else if (as_nav(AS_UP) && f->grid.index < cols) { f->zone = 0; input = false; }
+        if (nc != cur) { folder_set_type(f, nc ? types[nc - 1] : ""); cur = nc; }
+    }
+
+    if (tabs) {
+        AsRect row = as_cut_top(&body, AS_H_CHIP);
+        as_cut_top(&body, AS_U(2));
+        float x = row.x;
+        for (int k = 0; k <= nt; k++) {
+            char lab[48];
+            snprintf(lab, sizeof lab, "%s  %d", k ? vn_type_label(types[k - 1]) : "All", counts[k]);
+            float w = as_chip_w(lab);
+            if (as_chip(as_idx(as_id("vn.folder.tab"), k), as_rect(x, row.y, w, AS_H_CHIP), lab, k == cur, f->zone == 0 && k == cur) == AS_G_TAP) {
+                folder_set_type(f, k ? types[k - 1] : "");
+                f->zone = 0;
+                cur = k;
+            }
+            x += w + AS_U(1);
+        }
+        if (f->pending) as_spinner(as_right(row) - AS_U(2), as_cy(row), AS_U(2), TH->text3);
+    }
+
+    /* this tab's titles (shallow copies: the strings stay in f->items) */
+    MetaPreview *view = f->items;
+    int *map = NULL, nv = f->n;
+    if (f->type[0] && f->n) {
+        view = calloc((size_t)f->n, sizeof(MetaPreview));
+        map = calloc((size_t)f->n, sizeof(int));
+        nv = 0;
+        for (int i = 0; view && map && i < f->n; i++)
+            if (f->items[i].type && !strcmp(f->items[i].type, f->type)) { map[nv] = i; view[nv++] = f->items[i]; }
+        if (!view || !map) { free(view); free(map); view = f->items; map = NULL; nv = f->n; }
+    }
+    if (!nv && f->zone == 1 && tabs) f->zone = 0;
     int lp = -1;
-    int r = vn_poster_grid(as_id("vn.folder.grid"), body, f->items, f->n, &f->grid, input, 7, &lp);
-    if (r >= 0) vn_push(scr_details_create(f->items[r].type, f->items[r].id, f->items[r].name, f->items[r].poster));
+    int r = vn_poster_grid(as_id("vn.folder.grid"), body, view, nv, &f->grid, input && f->zone == 1, cols, &lp);
+    if (r >= 0) r = map ? map[r] : r;
+    if (lp >= 0) lp = map ? map[lp] : lp;
+    if (view != f->items) free(view);
+    free(map);
+    if (r >= 0) { f->zone = 1; vn_push(scr_details_create(f->items[r].type, f->items[r].id, f->items[r].name, f->items[r].poster)); }
     if (lp >= 0) {
         MetaPreview *m = &f->items[lp];
         int on = vn_library_toggle_preview(m);
@@ -179,13 +267,19 @@ static void folder_frame(VnScreen *s) {
         g_local_version++;
         if (on) vn_toast_ok("Saved to Library"); else vn_toast("Removed from Library");
     }
-    if (!f->n) {
+    if (!nv) {
         if (f->pending) as_spinner(as_cx(body), as_cy(body), AS_U(4), TH->text2);
+        else if (f->n) as_empty(body, as_icon_folder, "Nothing of this type", "Pick another tab", AS_NO_BTN, NULL);
         else as_empty(body, as_icon_folder, "This folder is empty", "Add catalogs to it in Settings \xE2\x80\xBA Collections", AS_NO_BTN, NULL);
     }
-    if (input && as_pressed(AS_BACK)) vn_pop();
-    AsHint h[] = { { AS_CONFIRM, 0, "Open" }, { AS_SQUARE, 0, "Save" }, { AS_BACK, 0, "Back" } };
-    as_hints(as_frame_hints(), f->n ? h : &h[2], f->n ? 3 : 1);
+    if (!vn_text_active() && as_pressed(AS_BACK)) vn_pop();
+    AsHint h[5];
+    int nh = 0;
+    if (tabs && f->zone == 0) h[nh++] = (AsHint){ AS_LEFT, AS_RIGHT, "Type" };
+    else if (nv) { h[nh++] = (AsHint){ AS_CONFIRM, 0, "Open" }; h[nh++] = (AsHint){ AS_SQUARE, 0, "Save" }; }
+    if (tabs && f->zone != 0) h[nh++] = (AsHint){ AS_TRIANGLE, 0, "Type" };
+    h[nh++] = (AsHint){ AS_BACK, 0, "Back" };
+    as_hints(as_frame_hints(), h, nh);
 }
 
 static void folder_destroy(VnScreen *s) {
@@ -201,6 +295,7 @@ VnScreen *scr_folder_create(const char *coll_id, const char *folder_id) {
     f->base.destroy = folder_destroy;
     snprintf(f->coll_id, sizeof f->coll_id, "%s", coll_id ? coll_id : "");
     snprintf(f->folder_id, sizeof f->folder_id, "%s", folder_id ? folder_id : "");
+    f->zone = 1;
     load(f);
     return &f->base;
 }

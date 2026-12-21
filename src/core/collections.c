@@ -1,5 +1,6 @@
 /* Nuvio collections, stored and edited as JSON. */
 #include "collections.h"
+#include "store.h"
 #include "common.h"
 
 #include <stdio.h>
@@ -10,7 +11,7 @@ int g_coll_version = 0;
 static JNode *g_root;     /* J_ARR of collections */
 static int g_dirty;
 
-static char *path(void) { return str_printf("%s/collections.json", DATA_DIR); }
+static char *path(void) { return str_printf("%s/collections.json", store_dir()); }
 
 static JNode *ensure_root(void) {
     if (!g_root || g_root->type != J_ARR) { json_free(g_root); g_root = json_new(J_ARR); }

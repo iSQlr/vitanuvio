@@ -31,6 +31,7 @@ typedef struct {
     char *base_url;
     int loaded;     /* manifest fetched + parsed */
     int failed;     /* fetch failed */
+    int enabled;    /* installed but may be excluded from all resource lookups */
     char *id, *name, *version, *description, *logo;
     char **types;
     int ntypes;
@@ -64,7 +65,7 @@ typedef struct {
 
 typedef struct {
     char *id, *type, *name, *poster, *background, *description, *logo;
-    char *release, *runtime, *genres, *rating, *cast;
+    char *release, *runtime, *genres, *rating, *cast, *trailer_id;
     Video *videos;
     int nvideos;
 } Meta;
@@ -81,6 +82,9 @@ typedef struct {
     int nhdr;
     Compat compat;
     int quality; /* vertical resolution guess, 0 unknown */
+    int fixed_height; /* HLS height, negative for a strict cap, 0 for player settings */
+    int downloadable; /* provider explicitly permits direct-file downloads */
+    char *filename; /* behaviorHints.filename, when provided */
 } Stream;
 
 typedef struct {
@@ -112,6 +116,7 @@ void streams_append(StreamList *dst, StreamList *src); /* moves items, frees src
 void streams_sort(StreamList *l);
 void streamlist_free(StreamList *l);
 void stream_free_fields(Stream *s);
+int stream_label_quality(const char *text);
 Compat stream_compat(const char *text, int not_web_ready, int *quality_out);
 
 /* --- blocking fetches (call from worker threads) --- */

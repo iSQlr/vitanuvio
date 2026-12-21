@@ -18,6 +18,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/power.h>
 #include <psp2/sysmodule.h>
+#include "player_es.h"
 /* Memory, as in Cutscene (dadcapgamer, MIT), which runs SceAvPlayer beside an Astro UI on
  * real hardware: a 64 MB newlib heap (VitaNuvio's stream cache is 8 MB) and a 16 MB heap for
  * the system libc that SceAvPlayer allocates from. 1.0.0-beta.2 asked for 160 + 16 MB in
@@ -50,6 +51,7 @@ static void startup(void) {
     boot_log("settings");
     settings_load();
     vn_apply_appearance();
+    account_select_store();   /* the signed-in profile's own add-ons, library and progress */
     coll_load();
     boot_log("library");
     progress_load();
@@ -62,7 +64,13 @@ static void startup(void) {
     boot_log("player");
     pl_global_init();
     if (!net_is_connected()) vn_toast_err("Not connected to Wi-Fi");
-    vn_push(scr_main_create());
+    /* like Nuvio: pick who's watching first when the account has several profiles */
+    if (account_signed_in() &&
+        (account_profile_pin_enabled_at(account_profile_pos()) ||
+         (account_profile_count() > 1 && !vn_setting_on("profile.remember", 1))) &&
+        !getenv("VN_SKIP_PROFILES"))
+        vn_push(scr_profiles_create(1));
+    else vn_push(scr_main_create());
     if (vn_setting_on("update.auto", 1) && net_is_connected()) up_check(1);   /* quiet unless there's news */
 }
 
@@ -70,6 +78,7 @@ static void tick(void) {
     jobs_poll(16);
     img_pump();
     account_tick();
+    vn_download_tick();
     vn_text_pump();
     VnScreen *top = vn_top();
     if (top && top->frame) top->frame(top);
@@ -162,6 +171,7 @@ int main(int argc, char **argv) {
     scePowerSetGpuClockFrequency(222);
     scePowerSetGpuXbarClockFrequency(166);
     sceSysmoduleLoadModule(SCE_SYSMODULE_AVPLAYER);
+    es_reserve_vram();
 #endif
     boot_log("start " VN_VERSION);
     AsAppConfig cfg = { .title = "VitaNuvio", .mode = AS_MODE_DUSK, .accent = AS_ACCENT_IRIS };
@@ -200,6 +210,8 @@ int main(int argc, char **argv) {
         as_frame_end();
         if (++frames == 120) boot_log("running");
     }
+    VnScreen *last = vn_top();
+    if (last && last->close) last->close(last);
     progress_save();
     pl_close();
 #ifdef __vita__

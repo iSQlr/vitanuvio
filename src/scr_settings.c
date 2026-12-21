@@ -1,3 +1,4 @@
+#include <limits.h>
 /* Settings: the tab's list, and one page per section (account, add-ons,
  * collections, home rows, player, appearance, about). */
 #include "vn.h"
@@ -7,13 +8,14 @@
 #include "net.h"
 #include "player.h"
 #include "subs.h"
+#include "transcode.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { P_ACCOUNT, P_ADDONS, P_COLLECTIONS, P_COLLECTION, P_FOLDER, P_HOME, P_PLAYER, P_APPEARANCE, P_ABOUT, P_CREDITS, P_UPDATES, P_DONATE, P_QR, P_LAYOUT };
+enum { P_ACCOUNT, P_ADDONS, P_COLLECTIONS, P_COLLECTION, P_FOLDER, P_HOME, P_PLAYER, P_APPEARANCE, P_ABOUT, P_CREDITS, P_UPDATES, P_DONATE, P_QR, P_LAYOUT, P_SYNC_PENDING };
 enum { DLG_NONE, DLG_SIGNOUT, DLG_REMOVE_ADDON, DLG_DELETE_COLL, DLG_DELETE_FOLDER, DLG_INSTALL };
 
 typedef struct {
@@ -25,7 +27,7 @@ typedef struct {
     int dlg_shown;           /* the pop-up has been on screen for a frame (ignore the press that opened it) */
     /* account */
     char email[256], pass[256];
-    int busy;
+    int busy, sync_page;
     /* collections: which one, by id (indexes move when sync replaces the blob) */
     char coll_id[128], folder_id[128];
     /* home rows */
@@ -117,14 +119,18 @@ void vn_settings_tab(bool input) {
         { as_icon_play, "Player", "Subtitles, skipping, auto-play, picture size", NULL, AS_ACC_CHEVRON },
         { as_icon_moon, "Appearance", "Theme, accent colour, clock", NULL, AS_ACC_CHEVRON },
         { as_icon_download, "Updates", upd, NULL, AS_ACC_CHEVRON },
-        { as_icon_heart, "Support VitaNuvio", "Donate with PayPal: paypal.me/IsraelSQlr", NULL, AS_ACC_ICON },
+        { as_icon_heart, "Support VitaNuvio", "Donate on Ko-fi: ko-fi.com/isqlr", NULL, AS_ACC_ICON },
         { as_icon_info, "About VitaNuvio", ver, NULL, AS_ACC_CHEVRON },
+        { as_icon_download, "Downloads", "Play files saved on this Vita", NULL, AS_ACC_CHEVRON },
+        { as_icon_list, "Tonight’s queue", "Play the movies and episodes you picked", NULL, AS_ACC_CHEVRON },
     };
     rows[7].selected = up_state() == UP_AVAILABLE || up_state() == UP_READY;
     rows[8].acc_icon = as_icon_heart_fill;
     static const int K[] = { P_ACCOUNT, P_ADDONS, P_COLLECTIONS, P_HOME, P_PLAYER, P_APPEARANCE, P_UPDATES, P_DONATE, P_ABOUT };
     int r = vn_list(as_id("vn.settings.tab"), as_frame_body(), rows, (int)AS_LEN(rows), &g_tab_list, input, NULL);
-    if (r >= 0) vn_push(page_create(K[r]));
+    if (r == (int)AS_LEN(K)) vn_push(scr_downloads_create());
+    else if (r == (int)AS_LEN(K) + 1) vn_push(scr_tonight_create());
+    else if (r >= 0) vn_push(page_create(K[r]));
 }
 
 /* ------------------------------------------------------------------ account */
@@ -136,7 +142,7 @@ static void sign_in_done(int ok, const char *message, void *ud) {
     Page *p = ud;
     if (!vn_screen_release(&p->base)) return;
     p->busy = 0;
-    if (ok) { memset(p->pass, 0, sizeof p->pass); as_list_set(&p->list, 4, 1); vn_toast_ok(message && *message ? message : "Signed in"); }
+    if (ok) { memset(p->pass, 0, sizeof p->pass); as_list_set(&p->list, 5, 1); vn_toast_ok(message && *message ? message : "Signed in"); }
     else vn_toast_err(message && *message ? message : "Couldn't sign in");
 }
 
@@ -150,10 +156,16 @@ static void start_sign_in(Page *p, int create) {
 
 static void fmt_ago(char *out, size_t n, uint64_t at) {
     if (!at) { snprintf(out, n, "Not synced yet"); return; }
-    uint64_t s = (now_ms() - at) / 1000;
+    uint64_t now = epoch_ms();
+    uint64_t s = now > at ? (now - at) / 1000 : 0;
     if (s < 60) snprintf(out, n, "Synced just now");
     else if (s < 3600) snprintf(out, n, "Synced %d min ago", (int)(s / 60));
     else snprintf(out, n, "Synced %d h ago", (int)(s / 3600));
+}
+
+static void set_nuvio_server(const char *value, void *ud) {
+    (void)ud;
+    if (value && !account_signed_in()) settings_set("acct.custom_server", value);
 }
 
 static void frame_account(Page *p) {
@@ -174,54 +186,67 @@ static void frame_account(Page *p) {
         char dots[40] = "";
         size_t pl = strlen(p->pass);
         for (size_t i = 0; i < pl && i < 12; i++) memcpy(dots + i * 3, "\xE2\x80\xA2", 3);
-        AsRowSpec rows[5] = {
+        const char *custom = settings_get("acct.custom_server");
+        AsRowSpec rows[6] = {
             { as_icon_grid, "Sign in with QR code", "Scan with your phone and approve, like Nuvio on TV", NULL, AS_ACC_CHEVRON },
             { as_icon_user, "Email", NULL, p->email[0] ? p->email : "Not set", AS_ACC_VALUE },
             { as_icon_info, "Password", NULL, pl ? dots : "Not set", AS_ACC_VALUE },
             { as_icon_check, p->busy == 1 ? "Signing in\xE2\x80\xA6" : "Sign in with email", NULL, NULL, AS_ACC_CHEVRON },
             { as_icon_plus, p->busy == 2 ? "Creating account\xE2\x80\xA6" : "Create account", NULL, NULL, AS_ACC_CHEVRON },
+            { as_icon_wifi, "Nuvio server", "Leave blank for Nuvio cloud", custom && *custom ? custom : "Nuvio cloud", AS_ACC_VALUE },
         };
         rows[0].selected = true;
+        rows[0].disabled = custom && *custom;
+        rows[5].disabled = p->busy != 0;
         rows[3].disabled = rows[4].disabled = p->busy != 0;
-        int r = vn_list(as_id("vn.acc.out"), body, rows, 5, &p->list, input, NULL);
+        int r = vn_list(as_id("vn.acc.out"), body, rows, 6, &p->list, input, NULL);
         if (r == 0) vn_push(page_create(P_QR));
         else if (r == 1) vn_text_open("Email", p->email, 0, set_email, p);
         else if (r == 2) vn_text_open("Password", "", 1, set_pass, p);
         else if (r == 3) start_sign_in(p, 0);
         else if (r == 4) start_sign_in(p, 1);
+        else if (r == 5) vn_text_open("Self-hosted Nuvio server", custom ? custom : "", 0, set_nuvio_server, p);
         if (p->busy) as_spinner(as_right(body) - AS_U(4), body.y + (AS_H_ROW_DETAIL + AS_HALF) * 3.5f, AS_U(2), TH->text2);
     } else {
-        char synced[64], profile[96];
+        char synced[64], profile[96], pending[96];
+        snprintf(pending, sizeof pending, "%d progress · %d watched changes",
+                 progress_dirty_list(NULL, INT_MAX), watched_pending(NULL, INT_MAX));
         fmt_ago(synced, sizeof synced, account_last_sync());
         SyncState ss = account_sync_state();
-        const char *sd = ss == SYNC_RUNNING ? "Syncing\xE2\x80\xA6" : ss == SYNC_ERROR && account_sync_message() ? account_sync_message() : synced;
+        const char *error = account_last_sync_error();
+        const char *sd = ss == SYNC_RUNNING ? "Syncing…" : "Send updates and check for changes";
         int np = account_profile_count();
         snprintf(profile, sizeof profile, "%s", account_profile_name() ? account_profile_name() : "Main");
-        AsRowSpec rows[4] = {
-            { as_icon_user, "Signed in as", account_email(), NULL, AS_ACC_NONE },
+        AsRowSpec rows[] = {
+            { as_icon_user, "Signed in as", account_email(), NULL, AS_ACC_NONE, .disabled = true },
             { as_icon_display, "Profile", np > 1 ? "Left / right to switch" : NULL, profile, np > 1 ? AS_ACC_CYCLE : AS_ACC_VALUE },
+            { as_icon_check, "Remember last profile", "Open Home directly with this profile next time", NULL, AS_ACC_TOGGLE },
             { as_icon_refresh, "Sync now", sd, NULL, AS_ACC_NONE },
-            { as_icon_close, "Sign out", NULL, NULL, AS_ACC_NONE },
+            { as_icon_clock, "Waiting to sync", pending, NULL, AS_ACC_CHEVRON },
+            { as_icon_check, "Last successful sync", synced, NULL, AS_ACC_NONE, .disabled = true },
+            { as_icon_warning, "Latest sync error", *error ? error : "No errors recorded", NULL, AS_ACC_NONE, .disabled = true },
+            { as_icon_close, "Sign out", NULL, NULL, AS_ACC_NONE, .danger = true },
         };
-        rows[0].disabled = true;
-        rows[2].danger = ss == SYNC_ERROR;
-        rows[3].danger = true;
+        rows[2].on = vn_setting_on("profile.remember", 1);
+        rows[3].danger = ss == SYNC_ERROR;
         if (p->list.index == 0) p->list.index = 1;
         int cyc = 0;
-        int r = vn_list(as_id("vn.acc.in"), body, rows, 4, &p->list, input, &cyc);
+        int r = vn_list(as_id("vn.acc.in"), body, rows, AS_LEN(rows), &p->list, input, &cyc);
         if ((r == 1 || (cyc && p->list.index == 1)) && np > 1) {
             int cur = account_profile(), pos = 0, idx = 0;
             for (int i = 0; i < np; i++) { int ix; account_profile_name_at(i, &ix); if (ix == cur) pos = i; }
             account_profile_name_at((pos + (cyc < 0 ? np - 1 : 1)) % np, &idx);
             account_set_profile(idx);
-        } else if (r == 2) account_sync_now();
-        else if (r == 3) { p->dlg = DLG_SIGNOUT; p->dlg_focus = 1; }   /* you chose Sign out: confirm is the default */
+        } else if (r == 2) settings_set("profile.remember", rows[2].on ? "0" : "1");
+        else if (r == 3) account_sync_now();
+        else if (r == 4) vn_push(page_create(P_SYNC_PENDING));
+        else if (r == 7) { p->dlg = DLG_SIGNOUT; p->dlg_focus = 1; }   /* you chose Sign out: confirm is the default */
     }
     if (input && as_pressed(AS_BACK)) vn_pop();
     hints2("Select", NULL, 0);
     if (run_dialog(p, "Sign out of Nuvio?", "VitaNuvio stops syncing with your Nuvio account. Your Library, progress and add-ons stay on this Vita, and you can sign in again any time.", "Sign out")) {
         account_sign_out();
-        as_list_set(&p->list, 4, 0);
+        as_list_set(&p->list, 5, 0);
         vn_toast("Signed out");
     }
 }
@@ -231,43 +256,85 @@ static void frame_account(Page *p) {
 static void install_cb(const char *t, void *ud) { (void)ud; if (t && *t) reg_install(t); }
 
 static void addon_detail(const Addon *a, char *out, size_t n) {
-    if (a->failed) { snprintf(out, n, "Couldn't load this add-on"); return; }
-    if (!a->loaded) { snprintf(out, n, "Loading\xE2\x80\xA6"); return; }
-    int cat = a->ncats > 0, st = addon_supports(a, "stream", NULL, NULL), me = addon_supports(a, "meta", NULL, NULL),
-        su = addon_supports(a, "subtitles", NULL, NULL);
-    snprintf(out, n, "%s%s%s%s%s%s%s%s", a->version ? "v" : "", a->version ? a->version : "",
-             cat ? "  \xC2\xB7  catalogs" : "", me ? "  \xC2\xB7  details" : "", st ? "  \xC2\xB7  streams" : "",
-             su ? "  \xC2\xB7  subtitles" : "", "", "");
+    const char *status = a->enabled ? "Active" : "Inactive";
+    if (a->failed) {
+        snprintf(out, n, "%s  \xC2\xB7  couldn't load manifest", status);
+        return;
+    }
+    if (!a->loaded) {
+        snprintf(out, n, "%s  \xC2\xB7  loading manifest\xE2\x80\xA6", status);
+        return;
+    }
+    snprintf(out, n, "%s  \xC2\xB7  %d resource%s  \xC2\xB7  %d catalog%s%s%s",
+             status, a->nres, a->nres == 1 ? "" : "s", a->ncats, a->ncats == 1 ? "" : "s",
+             a->version && *a->version ? "  \xC2\xB7  v" : "",
+             a->version && *a->version ? a->version : "");
 }
 
 static void frame_addons(Page *p) {
-    char meta[32];
-    snprintf(meta, sizeof meta, "%d installed", g_naddons);
+    char meta[64];
+    static const struct { const char *name, *setting, *action; } native[] = {
+        { VN_ANIZONE_NAME, "provider.anizone", "Install standalone anime streams" },
+        { VN_MOVIEBOX_NAME, "provider.moviebox", "Install standalone movie and series streams" },
+    };
+    const char *installed_text[AS_LEN(native)];
+    int installed = 0;
+    for (size_t i = 0; i < AS_LEN(native); i++) {
+        installed_text[i] = settings_get(native[i].setting);
+        installed += installed_text[i] && !strcmp(installed_text[i], "1");
+    }
+    int active = installed;
+    for (int i = 0; i < g_naddons; i++) active += g_addons[i]->enabled != 0;
+    snprintf(meta, sizeof meta, "%d installed  ·  %d active", g_naddons + installed, active);
     page_frame_begin(p, "Add-ons", meta);
     bool input = page_input(p);
-    int n = g_naddons + 1;
+    int native_row = g_naddons + 1;
+    int n = native_row + (int)AS_LEN(native);
     AsRowSpec *rows = calloc((size_t)n, sizeof(AsRowSpec));
     char (*det)[160] = calloc((size_t)n, sizeof *det);
     if (!rows || !det) { free(rows); free(det); return; }
     rows[0] = (AsRowSpec){ as_icon_plus, "Install add-on", "Paste a manifest link from any Stremio-compatible add-on", NULL, AS_ACC_CHEVRON };
-    for (int i = 1; i < n; i++) {
+    for (int i = 1; i < native_row; i++) {
         const Addon *a = g_addons[i - 1];
         addon_detail(a, det[i], sizeof det[i]);
-        rows[i] = (AsRowSpec){ a->failed ? as_icon_warning : as_icon_grid, a->name ? a->name : a->manifest_url, det[i], NULL, AS_ACC_ICON };
-        rows[i].acc_icon = as_icon_more;
+        rows[i] = (AsRowSpec){ a->failed ? as_icon_warning : as_icon_grid, a->name ? a->name : a->manifest_url, det[i], NULL, AS_ACC_TOGGLE };
+        rows[i].on = a->enabled;
         rows[i].danger = a->failed;
     }
+    for (size_t i = 0; i < AS_LEN(native); i++) {
+        int on = installed_text[i] && !strcmp(installed_text[i], "1");
+        rows[native_row + i] = (AsRowSpec){ on ? as_icon_grid : as_icon_plus, native[i].name,
+            on ? "Installed on this Vita · Select to remove" : native[i].action, NULL, AS_ACC_CHEVRON };
+    }
     int r = vn_list(as_id("vn.addons"), as_frame_body(), rows, n, &p->list, input, NULL);
+    int selected_native = p->list.index >= native_row && p->list.index < n ? p->list.index - native_row : -1;
+    int selected_on = selected_native >= 0 && installed_text[selected_native] &&
+        !strcmp(installed_text[selected_native], "1");
     free(rows);
     free(det);
     if (r == 0) vn_text_open("Add-on link (manifest.json or stremio://)", "", 0, install_cb, NULL);
-    else if (r > 0 || (input && as_pressed(AS_TRIANGLE) && p->list.index > 0)) {
-        int idx = (r > 0 ? r : p->list.index) - 1;
+    else if (r >= native_row) {
+        int i = r - native_row;
+        int on = installed_text[i] && !strcmp(installed_text[i], "1");
+        settings_set(native[i].setting, on ? "0" : "1");
+        const char *saved = settings_get(native[i].setting);
+        if (saved && !strcmp(saved, on ? "0" : "1")) vn_toast(on ? "Provider removed" : "Provider installed");
+    } else if (r > 0) reg_set_enabled(r - 1, !g_addons[r - 1]->enabled);
+    if (input && as_pressed(AS_TRIANGLE) && p->list.index > 0 && p->list.index < native_row) {
+        int idx = p->list.index - 1;
         const char *opts[] = { "Move up", "Move down", "Remove add-on" };
         vn_choice_open(&p->choice, g_addons[idx]->name ? g_addons[idx]->name : "Add-on", opts, 3, 0, idx);
     }
     if (input && as_pressed(AS_BACK)) vn_pop();
-    hints2(p->list.index == 0 ? "Install" : "Options", NULL, 0);
+    if (p->list.index == 0)
+        hints2("Install", NULL, 0);
+    else if (p->list.index >= native_row)
+        hints2(selected_on ? "Remove" : "Install", NULL, 0);
+    else {
+        AsHint h[] = { { AS_UP, AS_DOWN, "Move" }, { AS_CONFIRM, 0, "Toggle" },
+                       { AS_TRIANGLE, 0, "Options" }, { AS_BACK, 0, "Back" } };
+        as_hints(as_frame_hints(), h, (int)AS_LEN(h));
+    }
     int c = vn_choice_frame(&p->choice);
     int idx = p->choice.tag;
     if (c == 0 && idx > 0) { reg_move(idx, -1); p->list.index--; }
@@ -441,7 +508,7 @@ static void frame_folder(Page *p) {
     int ns = 0;
     for (int a = 0; a < g_naddons; a++) {
         Addon *ad = g_addons[a];
-        if (!ad->loaded || !ad->id) continue;
+        if (!ad->enabled || !ad->loaded || !ad->id) continue;
         for (int k = 0; k < ad->ncats && ns < 160; k++)
             if (!ad->cats[k].search_required && !ad->cats[k].other_required) srcs[ns++] = (Src){ ad, &ad->cats[k] };
     }
@@ -485,7 +552,7 @@ static void frame_home(Page *p) {
     page_frame_begin(p, "Home screen", "Choose and order the rows");
     bool input = page_input(p);
     if (p->ncats == 0) p->ncats = vn_home_catalogs(p->cats, MAX_HOME_CATS);
-    int n = 4 + p->ncats;
+    int n = 7 + p->ncats;
     AsRowSpec *rows = calloc((size_t)n, sizeof(AsRowSpec));
     char (*lab)[160] = calloc((size_t)n, sizeof *lab);
     if (!rows || !lab) { free(rows); free(lab); return; }
@@ -498,21 +565,44 @@ static void frame_home(Page *p) {
     rows[2].on = vn_setting_on("home.mylist", 1);
     rows[3] = (AsRowSpec){ as_icon_folder, "Collections", NULL, NULL, AS_ACC_TOGGLE };
     rows[3].on = vn_setting_on("home.collections", 1);
+    rows[4] = (AsRowSpec){ as_icon_clock, "Recently Watched", NULL, NULL, AS_ACC_TOGGLE };
+    rows[4].on = vn_setting_on("home.recent", 1);
+    static const int minutes[] = { 0, 15, 30, 60 };
+    static const char *const times[] = { "Off", "15 min", "30 min", "60 min" };
+    const char *time = settings_get("home.fits_minutes");
+    int time_index = 2;
+    for (int i = 0; time && i < 4; i++) if (atoi(time) == minutes[i]) time_index = i;
+    rows[5] = (AsRowSpec){ as_icon_clock, "What fits?", "Unfinished titles you have time to finish", times[time_index], AS_ACC_CYCLE };
+    rows[6] = (AsRowSpec){ as_icon_refresh, "Follow Nuvio TV catalogs", "Import matching TV catalog rows on sync", NULL, AS_ACC_TOGGLE };
+    rows[6].on = vn_setting_on("home.follow_tv", 0);
     for (int i = 0; i < p->ncats; i++) {
         HomeCat *h = &p->cats[i];
-        snprintf(lab[i + 4], sizeof lab[0], "%s  \xC2\xB7  %s", h->c->name ? h->c->name : h->c->id, vn_type_label(h->c->type));
-        rows[i + 4] = (AsRowSpec){ as_icon_grid, lab[i + 4], h->a->name, NULL, AS_ACC_TOGGLE };
-        rows[i + 4].on = h->visible;
+        snprintf(lab[i + 7], sizeof lab[0], "%s  \xC2\xB7  %s", h->c->name ? h->c->name : h->c->id, vn_type_label(h->c->type));
+        rows[i + 7] = (AsRowSpec){ as_icon_grid, lab[i + 7], h->a->name, NULL, AS_ACC_TOGGLE };
+        rows[i + 7].on = h->visible;
     }
     int r = vn_list(as_id("vn.home.rows"), as_frame_body(), rows, n, &p->list, input, NULL);
     free(rows);
     free(lab);
-    static const char *const K[] = { "home.cw", "home.mylist", "home.collections" };
+    static const char *const K[] = { "home.cw", "home.mylist", "home.collections", "home.recent" };
     if (r == 0) vn_push(page_create(P_LAYOUT));
-    else if (r >= 1 && r < 4) { settings_set(K[r - 1], vn_setting_on(K[r - 1], 1) ? "0" : "1"); g_addons_version++; }
-    else if (r >= 4) { p->cats[r - 4].visible = !p->cats[r - 4].visible; vn_home_save(p->cats, p->ncats); }
+    else if (r >= 1 && r < 5) { settings_set(K[r - 1], vn_setting_on(K[r - 1], 1) ? "0" : "1"); g_addons_version++; }
+    else if (r == 5) {
+        char value[8];
+        snprintf(value, sizeof value, "%d", minutes[(time_index + 1) % 4]);
+        settings_set("home.fits_minutes", value);
+        g_addons_version++;
+    }
+    else if (r == 6) {
+        int on = !vn_setting_on("home.follow_tv", 0);
+        settings_set("home.follow_tv", on ? "1" : "0");
+        p->ncats = vn_home_catalogs(p->cats, MAX_HOME_CATS);
+        g_addons_version++;
+        if (on) account_changed();
+    }
+    else if (r >= 7) { p->cats[r - 7].visible = !p->cats[r - 7].visible; vn_home_save(p->cats, p->ncats); }
     /* L / R move the focused catalog row */
-    int i = p->list.index - 4;
+    int i = p->list.index - 7;
     if (input && i >= 0 && i < p->ncats) {
         int d = as_nav(AS_L) ? -1 : as_nav(AS_R) ? 1 : 0;
         if (d && i + d >= 0 && i + d < p->ncats) {
@@ -633,8 +723,97 @@ static const char *const SUB_CODES[] = { "off", "eng", "spa", "fre", "ger", "por
 #define NSUB ((int)AS_LEN(SUB_CODES))
 static const int SKIPS[] = { 5, 10, 15, 30 };
 static const int BOOSTS[] = { 100, 125, 150, 175, 200, 250, 300 };
+static const char *const TRANSCODE_MODES[] = { "Off", "When needed", "Always" };
+static int g_transcode_test_state;
+static unsigned g_transcode_test_generation;
+static char g_transcode_test_result[64] = "Not tested";
 
 static int idx_of_int(const int *v, int n, int x, int def) { for (int i = 0; i < n; i++) if (v[i] == x) return i; return def; }
+
+typedef struct {
+    char *url, *server;
+    unsigned generation;
+    int ok;
+    char message[128];
+} TranscodePingJob;
+
+static void transcode_ping_work(void *ud) {
+    TranscodePingJob *job = ud;
+    char *body = NULL;
+    size_t len = 0;
+    int status = http_get(job->url, NULL, 0, &body, &len, 256);
+    if (status == 200 && body && len == 2 && !memcmp(body, "ok", 2)) {
+        job->ok = 1;
+        snprintf(job->message, sizeof job->message, "Transcoding server is reachable");
+    } else if (status == 200) {
+        snprintf(job->message, sizeof job->message, "Unexpected response from the transcoding server");
+    } else if (status > 0) {
+        snprintf(job->message, sizeof job->message, "Server replied with HTTP %d", status);
+    } else {
+        snprintf(job->message, sizeof job->message, "Network error %d contacting the server", status);
+    }
+    free(body);
+}
+
+static void transcode_ping_done(void *ud) {
+    TranscodePingJob *job = ud;
+    const char *server = settings_get("player.transcode_server");
+    if (job->generation == g_transcode_test_generation) {
+        if (!server || !job->server || strcmp(server, job->server)) {
+            g_transcode_test_state = 0;
+            snprintf(g_transcode_test_result, sizeof g_transcode_test_result, "Not tested");
+        } else {
+            g_transcode_test_state = job->ok ? 2 : -1;
+            snprintf(g_transcode_test_result, sizeof g_transcode_test_result, "%s", job->ok ? "Connected" : "Failed");
+            if (job->ok) vn_toast_ok(job->message);
+            else vn_toast_err(job->message);
+        }
+    }
+    free(job->url);
+    free(job->server);
+    free(job);
+}
+
+static void transcode_server_changed(const char *text, void *ud) {
+    (void)ud;
+    if (!text) return;
+    if (*text && !vn_transcode_server_valid(text)) {
+        vn_toast_err("Enter a valid HTTP(S) server address without a query or fragment");
+        return;
+    }
+    settings_set("player.transcode_server", text);
+    g_transcode_test_generation++;
+    g_transcode_test_state = 0;
+    snprintf(g_transcode_test_result, sizeof g_transcode_test_result, "Not tested");
+}
+
+static void transcode_test_start(void) {
+    const char *server = settings_get("player.transcode_server");
+    if (!server || !vn_transcode_server_valid(server)) {
+        vn_toast_err("Set a valid transcoding server address first");
+        return;
+    }
+    if (g_transcode_test_state == 1) return;
+    size_t n = strlen(server);
+    while (n && server[n - 1] == '/') n--;
+    char *url = str_printf("%.*s/ping", (int)n, server);
+    TranscodePingJob *job = calloc(1, sizeof *job);
+    char *server_copy = xstrdup(server);
+    if (!url || !job || !server_copy) {
+        free(url);
+        free(server_copy);
+        free(job);
+        vn_toast_err("Couldn't start the server test");
+        return;
+    }
+    job->url = url;
+    job->server = server_copy;
+    job->generation = ++g_transcode_test_generation;
+    snprintf(job->message, sizeof job->message, "No response from the transcoding server");
+    g_transcode_test_state = 1;
+    snprintf(g_transcode_test_result, sizeof g_transcode_test_result, "Testing...");
+    jobs_submit(transcode_ping_work, transcode_ping_done, job);
+}
 
 static void frame_player(Page *p) {
     page_frame_begin(p, "Player", NULL);
@@ -656,11 +835,19 @@ static void frame_player(Page *p) {
     int bi = idx_of_int(BOOSTS, (int)AS_LEN(BOOSTS), bs ? atoi(bs) : 100, 0);
     char boost[16];
     snprintf(boost, sizeof boost, "%d%%", BOOSTS[bi]);
-    static const int QUAL[] = { 0, 480, 360 };
-    static const char *const QUAL_L[] = { "Any", "Up to 480p", "Up to 360p" };
+    static const int QUAL[] = { 0, 1080, 720, 480, 360 };
+    static const char *const QUAL_L[] = { "Auto", "Up to 1080p", "Up to 720p", "Up to 480p", "Up to 360p" };
+    enum { NQUAL = 5 };
     const char *qs = settings_get("player.maxq");
-    int qi = idx_of_int(QUAL, 3, qs ? atoi(qs) : 0, 0);
-    const char *qdet = qi ? "Only streams at this quality or lower: smoother on slow Wi-Fi" : "Show streams of every quality";
+    int qi = idx_of_int(QUAL, NQUAL, qs ? atoi(qs) : 0, 0);
+    const char *tm = settings_get("player.transcode_mode");
+    int tmi = tm ? CLAMP(atoi(tm), 0, 2) : 0;
+    const char *ts = settings_get("player.transcode_server");
+    char server[80];
+    snprintf(server, sizeof server, "%s", ts && *ts ? ts : "Not set");
+    const char *qdet = qi == 0 ? "Adaptive streams target up to 480p for smoother playback" :
+                       qi == 1 ? "HLS plays at 1080p where offered (the Vita's HD decoder); hides 4K streams" :
+                                 "HLS plays at this quality; hides streams above it. Smoother on slow Wi-Fi";
     AsRowSpec rows[] = {
         { as_icon_next, "Auto-play next episode", "Start the next episode when one ends", NULL, AS_ACC_TOGGLE },
         { as_icon_chevron_right, "Skip back / forward", "The \xE2\x80\xB9 \xE2\x80\xBA buttons, L / R and double-tap", skip, AS_ACC_CYCLE },
@@ -670,9 +857,16 @@ static void frame_player(Page *p) {
         { as_icon_volume, "Default audio boost", "Louder than the Vita's maximum", boost, AS_ACC_CYCLE },
         { as_icon_wifi, "Stream quality", qdet, QUAL_L[qi], AS_ACC_CYCLE },
         { as_icon_sun, "Right stick", "Up / down: volume  \xC2\xB7  left / right: brightness", NULL, AS_ACC_NONE },
+        { as_icon_wifi, "Transcoding", "Use your PC server to convert incompatible streams to H.264/AAC", TRANSCODE_MODES[tmi], AS_ACC_CYCLE },
+        { as_icon_display, "Transcoding server", "PC address, for example http://192.168.1.20:8088", server, AS_ACC_CHEVRON },
+        { as_icon_wifi, "Test server", "Checks that the server responds to /ping", g_transcode_test_result, AS_ACC_CHEVRON },
+        { as_icon_info, "Transcoding limits", "Seeking during server playback is unavailable", NULL, AS_ACC_NONE },
+        { as_icon_next, "Skip intro and outro", "Look up segment timings from IntroDB", NULL, AS_ACC_TOGGLE },
     };
     rows[0].on = vn_setting_on("player.autoplay", 1);
     rows[7].disabled = true;
+    rows[11].disabled = true;
+    rows[12].on = vn_setting_on("player.skip_segments", 1);
     int cyc = 0;
     int r = vn_list(as_id("vn.set.player"), as_frame_body(), rows, (int)AS_LEN(rows), &p->list, input, &cyc);
     int focus = p->list.index, d = r >= 0 ? 1 : cyc;
@@ -685,7 +879,17 @@ static void frame_player(Page *p) {
     case 3: snprintf(v, sizeof v, "%d", (zi + d + 3) % 3); settings_set("player.subsize", v); break;
     case 4: snprintf(v, sizeof v, "%d", (ai + d + PL_AR_COUNT) % PL_AR_COUNT); settings_set("player.aspect", v); break;
     case 5: { int nb = (int)AS_LEN(BOOSTS); snprintf(v, sizeof v, "%d", BOOSTS[(bi + d + nb) % nb]); settings_set("player.boost", v); break; }
-    case 6: snprintf(v, sizeof v, "%d", QUAL[(qi + d + 3) % 3]); settings_set("player.maxq", v); break;
+    case 6: snprintf(v, sizeof v, "%d", QUAL[(qi + d + NQUAL) % NQUAL]); settings_set("player.maxq", v); break;
+    case 8: snprintf(v, sizeof v, "%d", (tmi + d + 3) % 3); settings_set("player.transcode_mode", v); break;
+    case 9:
+        if (r == 9) vn_text_open("Transcoding server", ts ? ts : "", 0, transcode_server_changed, NULL);
+        break;
+    case 10:
+        if (r == 10) transcode_test_start();
+        break;
+    case 12:
+        if (r == 12) settings_set("player.skip_segments", rows[12].on ? "0" : "1");
+        break;
     default: break;
     }
     if (input && as_pressed(AS_BACK)) vn_pop();
@@ -695,9 +899,46 @@ static void frame_player(Page *p) {
 
 /* ------------------------------------------------------------------ appearance */
 
+typedef struct {
+    AsMode mode;
+    int accent;
+    const char *name;
+} ThemePreset;
+
+static const ThemePreset THEME_PRESETS[] = {
+    { AS_MODE_DUSK, AS_ACCENT_IRIS, "Dusk Iris" },
+    { AS_MODE_DUSK, AS_ACCENT_SKY + 1, "Dusk Ocean" },
+    { AS_MODE_DUSK, AS_ACCENT_SKY + 2, "Dusk Amber" },
+    { AS_MODE_DUSK, AS_ACCENT_SKY + 3, "Dusk Emerald" },
+    { AS_MODE_DAYLIGHT, AS_ACCENT_MINT, "Daylight Mint" },
+    { AS_MODE_DAYLIGHT, AS_ACCENT_SKY, "Daylight Sky" },
+    { AS_MODE_INK, AS_ACCENT_ROSE, "Ink Rose" },
+    { AS_MODE_OLED, AS_ACCENT_SKY + 1, "OLED Ocean" },
+};
+
+static int theme_preset_index(void) {
+    for (int i = 0; i < (int)AS_LEN(THEME_PRESETS); i++)
+        if (THEME_PRESETS[i].mode == as_theme_mode() && THEME_PRESETS[i].accent == as_theme_accent()) return i;
+    return -1;
+}
+
 void vn_apply_appearance(void) {
     const char *m = settings_get("ui.mode"), *a = settings_get("ui.accent"), *c = settings_get("ui.clock");
     int mode = m ? AS_CLAMP(atoi(m), 0, AS_MODE_COUNT - 1) : AS_MODE_DUSK;
+    static AsPalette palette;
+    static int palette_ready;
+    if (!palette_ready) {
+        palette = *as_palette_default();
+        static const AsAccentColors extra[] = {
+            { "Ocean",   { 108, 225, 230, 255 }, { 0, 53, 58, 255 }, { 0, 124, 131, 255 }, { 255, 255, 255, 255 } },
+            { "Amber",   { 255, 209, 102, 255 }, { 58, 38, 0, 255 }, { 139, 92, 0, 255 }, { 255, 255, 255, 255 } },
+            { "Emerald", { 127, 224, 160, 255 }, { 7, 51, 27, 255 }, { 27, 112, 66, 255 }, { 255, 255, 255, 255 } },
+        };
+        memcpy(&palette.accent[palette.accents], extra, sizeof extra);
+        palette.accents += (int)AS_LEN(extra);
+        palette_ready = 1;
+    }
+    as_palette_use(&palette);
     int acc = a ? AS_CLAMP(atoi(a), 0, as_accent_count() - 1) : AS_ACCENT_IRIS;
     as_theme_set((AsMode)mode, acc);
     as_set_clock_24h(c ? atoi(c) : -1);
@@ -713,11 +954,12 @@ static void frame_appearance(Page *p) {
     char accent[32];
     snprintf(accent, sizeof accent, "%s", as_accent_name(as_theme_accent()));
     if (accent[0] >= 'a' && accent[0] <= 'z') accent[0] = (char)(accent[0] - 32);
-    char mode[32];
-    snprintf(mode, sizeof mode, "%s", as_mode_name(as_theme_mode()));
-    if (mode[0] >= 'a' && mode[0] <= 'z') mode[0] = (char)(mode[0] - 32);
+    char theme[48];
+    int preset = theme_preset_index();
+    if (preset >= 0) snprintf(theme, sizeof theme, "%s", THEME_PRESETS[preset].name);
+    else snprintf(theme, sizeof theme, "%s \xC2\xB7 %s", as_mode_name(as_theme_mode()), accent);
     AsRowSpec rows[] = {
-        { as_icon_moon, "Theme", "Ink and OLED use true black, kind to OLED screens", mode, AS_ACC_CYCLE },
+        { as_icon_moon, "Theme", "Eight presets across dark, light and black backgrounds", theme, AS_ACC_CYCLE },
         { as_icon_star, "Accent colour", NULL, accent, AS_ACC_CYCLE },
         { as_icon_clock, "Clock", NULL, CLOCK[ci], AS_ACC_CYCLE },
         { as_icon_refresh, "Reduce motion", "Turn off sliding and springy animations", NULL, AS_ACC_TOGGLE },
@@ -727,7 +969,15 @@ static void frame_appearance(Page *p) {
     int r = vn_list(as_id("vn.set.look"), as_frame_body(), rows, 4, &p->list, input, &cyc);
     int target = r >= 0 ? r : cyc ? p->list.index : -1, d = r >= 0 ? 1 : cyc;
     char v[16];
-    if (target == 0) { snprintf(v, sizeof v, "%d", (as_theme_mode() + d + AS_MODE_COUNT) % AS_MODE_COUNT); settings_set("ui.mode", v); }
+    if (target == 0) {
+        int next = theme_preset_index();
+        if (next < 0) next = d > 0 ? -1 : (int)AS_LEN(THEME_PRESETS);
+        next = (next + d + (int)AS_LEN(THEME_PRESETS)) % (int)AS_LEN(THEME_PRESETS);
+        snprintf(v, sizeof v, "%d", THEME_PRESETS[next].mode);
+        settings_set("ui.mode", v);
+        snprintf(v, sizeof v, "%d", THEME_PRESETS[next].accent);
+        settings_set("ui.accent", v);
+    }
     else if (target == 1) { int na = as_accent_count(); snprintf(v, sizeof v, "%d", (as_theme_accent() + d + na) % na); settings_set("ui.accent", v); }
     else if (target == 2) { static const char *const CV[] = { "-1", "0", "1" }; settings_set("ui.clock", CV[(ci + d + 3) % 3]); }
     else if (target == 3 && r == 3) settings_set("ui.reduce_motion", rows[3].on ? "0" : "1");
@@ -763,7 +1013,7 @@ static void frame_about(Page *p) {
     as_txt(AS_T_CALLOUT, v, left.x, y, TH->text2, AS_AL_LEFT);
     y += as_txt_h(AS_T_CALLOUT);
     char by[64];
-    snprintf(by, sizeof by, "Created by %s", VN_AUTHOR);
+    snprintf(by, sizeof by, "by %s", VN_AUTHOR);
     as_txt(AS_T_LABEL, by, left.x, y, TH->accent_text, AS_AL_LEFT);
     y += as_txt_h(AS_T_LABEL) + AS_U(2);
     long dl = up_downloads();
@@ -784,8 +1034,8 @@ static void frame_about(Page *p) {
     else snprintf(upd, sizeof upd, up_state() == UP_CHECKING ? "Checking for updates\xE2\x80\xA6" : up_state() == UP_CURRENT ? "You're on the latest version" : "Check for a newer version");
     AsRowSpec rows[] = {
         { as_icon_download, newer ? "Update available" : "Updates", upd, NULL, AS_ACC_CHEVRON },
-        { as_icon_heart, "Support development", "Donations through PayPal help my family and new features", NULL, AS_ACC_ICON },
-        { as_icon_grid, "Source code", "github.com/Israel-SQlr/vitanuvio  \xC2\xB7  MIT licence", NULL, AS_ACC_CHEVRON },
+        { as_icon_heart, "Support development", "Donations on Ko-fi help my family and new features", NULL, AS_ACC_ICON },
+        { as_icon_grid, "Source code", "github.com/iSQlr/vitanuvio  \xC2\xB7  MIT licence", NULL, AS_ACC_CHEVRON },
         { as_icon_star, "Credits", "Astro, Cutscene, Nuvio, Stremio, VitaSDK and more", NULL, AS_ACC_CHEVRON },
     };
     rows[0].selected = newer;
@@ -1021,12 +1271,12 @@ static void frame_donate(Page *p) {
     y += as_txt_wrap(AS_T_CALLOUT, "VitaNuvio is free and always will be. If it brings your Vita back to life, a donation helps support my family and pays for new features, fixes and testing on real hardware.",
                      x, y, w, TH->text2, AS_AL_LEFT, 5);
     y += AS_U(2);
-    as_txt(AS_T_META, "Donate with PayPal", x, y, TH->text3, AS_AL_LEFT);
+    as_txt(AS_T_META, "Donate on Ko-fi", x, y, TH->text3, AS_AL_LEFT);
     y += as_txt_h(AS_T_META);
-    as_txt(AS_T_DISPLAY, "paypal.me/IsraelSQlr", x, y, TH->accent_text, AS_AL_LEFT);
+    as_txt(AS_T_DISPLAY, "ko-fi.com/isqlr", x, y, TH->accent_text, AS_AL_LEFT);
     y += as_txt_h(AS_T_DISPLAY) + AS_U(2);
     AsRowSpec rows[] = {
-        { as_icon_heart, "Open PayPal in the browser", "paypal.me/IsraelSQlr", NULL, AS_ACC_CHEVRON },
+        { as_icon_heart, "Open Ko-fi in the browser", "ko-fi.com/isqlr", NULL, AS_ACC_CHEVRON },
         { as_icon_star, "Star VitaNuvio on GitHub", "Helps others find it", NULL, AS_ACC_CHEVRON },
     };
     int r = vn_list(as_id("vn.donate"), as_rect(x - AS_U(2), y, w + AS_U(2), as_bottom(body) - y), rows, 2, &p->list, input, NULL);
@@ -1059,10 +1309,51 @@ static void frame_credits(Page *p) {
 
 /* ------------------------------------------------------------------ screen plumbing */
 
+static void frame_sync_pending(Page *p) {
+    enum { PAGE_SIZE = 24 };
+    page_frame_begin(p, "Waiting to sync", "Playback progress and watched changes");
+    const Progress *progress[200];
+    int np = progress_dirty_list(progress, AS_LEN(progress));
+    int nw = watched_pending(NULL, INT_MAX);
+    int count = np + nw, pages = (count + PAGE_SIZE - 1) / PAGE_SIZE;
+    p->sync_page = AS_CLAMP(p->sync_page, 0, AS_MAX(0, pages - 1));
+    int span = AS_MIN(PAGE_SIZE, count - p->sync_page * PAGE_SIZE);
+    AsRowSpec rows[PAGE_SIZE];
+    char detail[PAGE_SIZE][96];
+    for (int i = 0; i < span; i++) {
+        int index = p->sync_page * PAGE_SIZE + i;
+        if (index < np) {
+            const Progress *entry = progress[index];
+            snprintf(detail[i], sizeof detail[i], "%s%s%s", entry->removed ? "Remove progress" : "Playback progress",
+                     entry->episode_label ? " · " : "", entry->episode_label ? entry->episode_label : "");
+            rows[i] = (AsRowSpec){ as_icon_play, entry->name && *entry->name ? entry->name : entry->meta_id,
+                                   detail[i], NULL, AS_ACC_NONE };
+        } else {
+            const WatchedChange *entry = watched_pending_at(index - np);
+            const char *action = entry->watched ? "Mark watched" : "Mark unwatched";
+            if (entry->season >= 0) snprintf(detail[i], sizeof detail[i], "%s · S%dE%d", action, entry->season, entry->episode);
+            else snprintf(detail[i], sizeof detail[i], "%s", action);
+            rows[i] = (AsRowSpec){ as_icon_check, entry->title && *entry->title ? entry->title : entry->meta_id,
+                                   detail[i], NULL, AS_ACC_NONE };
+        }
+    }
+    if (span) vn_list(as_id("vn.acc.pending"), as_frame_body(), rows, span, &p->list, true, NULL);
+    else as_empty(as_frame_body(), as_icon_check, "Everything is synced", NULL, AS_BACK, "Back");
+    int step = as_pressed(AS_L) ? -1 : as_pressed(AS_R) ? 1 : 0;
+    if (step && p->sync_page + step >= 0 && p->sync_page + step < pages) {
+        p->sync_page += step;
+        memset(&p->list, 0, sizeof p->list);
+    }
+    if (as_pressed(AS_BACK)) vn_pop();
+    AsHint hints[] = { { AS_BACK, 0, "Back" }, { AS_L, AS_R, "Page" } };
+    as_hints(as_frame_hints(), hints, pages > 1 ? 2 : 1);
+}
+
 static void page_frame(VnScreen *s) {
     Page *p = (Page *)s;
     switch (p->kind) {
     case P_ACCOUNT: frame_account(p); break;
+    case P_SYNC_PENDING: frame_sync_pending(p); break;
     case P_ADDONS: frame_addons(p); break;
     case P_COLLECTIONS: frame_collections(p); break;
     case P_COLLECTION: frame_collection(p); break;
@@ -1118,3 +1409,4 @@ static VnScreen *page_create(int kind) {
 }
 
 VnScreen *scr_updates_create(void) { return page_create(P_UPDATES); }
+VnScreen *scr_addons_create(void) { return page_create(P_ADDONS); }

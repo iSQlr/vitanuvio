@@ -9,8 +9,43 @@
 
 #define MAX_PROGRESS 200
 
+/* Nuvio profiles keep their own add-ons, progress, library, watched history and collections:
+ * profile 1 (and signed out) in DATA_DIR itself, profile N in DATA_DIR/pN. settings.json is shared. */
+static int g_store_profile = 1;
+static char g_store_dir[300];
+static char g_backend_dir[300];
+
+void store_set_backend(const char *backend) {
+    g_backend_dir[0] = g_store_dir[0] = 0;
+    if (!backend || !*backend) return;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const unsigned char *c = (const unsigned char *)backend; *c; c++)
+        hash = (hash ^ *c) * UINT64_C(1099511628211);
+    snprintf(g_backend_dir, sizeof g_backend_dir, "%s/server-%016" PRIx64, DATA_DIR, hash);
+    ensure_dir(g_backend_dir);
+}
+
+void store_set_profile(int profile) { g_store_profile = profile >= 2 && profile <= 6 ? profile : 1; g_store_dir[0] = 0; }
+int store_profile(void) { return g_store_profile; }
+
+const char *store_dir(void) {
+    if (!g_store_dir[0]) {
+        const char *base = g_backend_dir[0] ? g_backend_dir : DATA_DIR;
+        if (g_store_profile <= 1) snprintf(g_store_dir, sizeof g_store_dir, "%s", base);
+        else snprintf(g_store_dir, sizeof g_store_dir, "%s/p%d", base, g_store_profile);
+    }
+    return g_store_dir;
+}
+
+static void ensure_store_dir(void) {
+    ensure_dir(DATA_DIR);
+    if (g_backend_dir[0]) ensure_dir(g_backend_dir);
+    if (g_store_profile > 1) ensure_dir(store_dir());
+}
+
 static char *data_path(const char *name) {
-    return str_printf("%s/%s", DATA_DIR, name);
+    if (!strcmp(name, "settings.json")) return str_printf("%s/%s", DATA_DIR, name);
+    return str_printf("%s/%s", store_dir(), name);
 }
 
 int store_load_addon_urls(char ***urls_out) {
@@ -46,7 +81,7 @@ int store_load_addon_urls(char ***urls_out) {
 }
 
 int store_save_addon_urls(char **urls, int count) {
-    ensure_dir(DATA_DIR);
+    ensure_store_dir();
     size_t total = 1;
     for (int i = 0; i < count; i++) total += strlen(urls[i]) + 1;
     char *buf = malloc(total);
@@ -116,6 +151,7 @@ void progress_load(void) {
         p->next_up = json_bool(e, "nextUp", 0);
         p->last_watched = (uint64_t)json_num(e, "lastWatched", 0);
         p->dirty = json_bool(e, "dirty", 0);
+        p->removed = json_bool(e, "removed", 0);
         if (p->updated > g_seq) g_seq = p->updated;
     }
     json_free(root);
@@ -135,7 +171,7 @@ static void append(char **buf, size_t *len, size_t *cap, const char *s) {
 }
 
 void progress_save(void) {
-    ensure_dir(DATA_DIR);
+    ensure_store_dir();
     size_t cap = 4096, len = 0;
     char *buf = malloc(cap);
     if (!buf) return;
@@ -150,10 +186,10 @@ void progress_save(void) {
         char *line = str_printf(
             "  {\"videoId\":%s,\"metaId\":%s,\"type\":%s,\"name\":%s,\"poster\":%s,"
             "\"episode\":%s,\"position\":%" PRIu64 ",\"duration\":%" PRIu64 ",\"updated\":%" PRIu64
-            ",\"nextUp\":%s,\"lastWatched\":%" PRIu64 ",\"dirty\":%s}%s\n",
+            ",\"nextUp\":%s,\"lastWatched\":%" PRIu64 ",\"dirty\":%s,\"removed\":%s}%s\n",
             vid ? vid : "\"\"", mid ? mid : "\"\"", ty ? ty : "\"movie\"", nm ? nm : "\"\"",
             po ? po : "null", ep ? ep : "null", p->position_ms, p->duration_ms, p->updated,
-            p->next_up ? "true" : "false", p->last_watched, p->dirty ? "true" : "false",
+            p->next_up ? "true" : "false", p->last_watched, p->dirty ? "true" : "false", p->removed ? "true" : "false",
             i + 1 < g_nprog ? "," : "");
         if (line) append(&buf, &len, &cap, line);
         free(line); free(vid); free(mid); free(ty); free(nm); free(po); free(ep);
@@ -220,14 +256,46 @@ void progress_update(const char *video_id, const char *meta_id, const char *type
     p->duration_ms = duration_ms;
     p->updated = ++g_seq;
     p->next_up = 0;
-    p->last_watched = epoch_ms();
+    p->removed = 0;
+    uint64_t now = epoch_ms();
+    p->last_watched = now > p->last_watched ? now : p->last_watched + 1;
     p->dirty = 1;
+}
+
+int progress_reset(const char *video_id) {
+    Progress *p = (Progress *)progress_get(video_id);
+    if (!p || p->removed) return 0;
+    if (p->next_up) {
+        progress_remove(video_id);
+    } else {
+        p->position_ms = 0;
+        p->duration_ms = 0;
+        p->removed = 1;
+        p->dirty = 1;
+        uint64_t now = epoch_ms();
+        p->last_watched = now > p->last_watched ? now : p->last_watched + 1;
+    }
+    progress_save();
+    return 1;
+}
+
+void progress_remote_delete(const char *video_id, const char *meta_id, int season, int episode) {
+    for (int i = g_nprog - 1; i >= 0; i--) {
+        Progress *p = &g_prog[i];
+        if (p->dirty || strcmp(p->meta_id, meta_id)) continue;
+        int ps = -1, pe = -1;
+        if (!p->episode_label || sscanf(p->episode_label, "S%dE%d", &ps, &pe) != 2)
+            video_id_episode(p->video_id, &ps, &pe);
+        if ((season == ps && episode == pe) || !strcmp(video_id, p->video_id))
+            progress_remove(p->video_id);
+    }
 }
 
 void progress_set_next_up(const char *video_id, const char *meta_id, const char *type,
                           const char *name, const char *poster, const char *episode_label) {
     const Progress *ex = progress_get(video_id);
     /* don't clobber real progress on that episode */
+    if (ex && ex->removed) return;
     if (ex && !ex->next_up && ex->position_ms > 0) {
         progress_update(ex->video_id, ex->meta_id, ex->type, ex->name, ex->poster, ex->episode_label,
                         ex->position_ms, ex->duration_ms);
@@ -257,7 +325,7 @@ int video_id_episode(const char *video_id, int *season, int *episode) {
 int progress_dirty_list(const Progress **out, int max) {
     int n = 0;
     for (int i = 0; i < g_nprog && n < max; i++)
-        if (g_prog[i].dirty && !g_prog[i].next_up) out[n++] = &g_prog[i];
+        if (g_prog[i].dirty && !g_prog[i].next_up) { if (out) out[n] = &g_prog[i]; n++; }
     return n;
 }
 
@@ -272,7 +340,7 @@ int progress_merge_remote(const char *video_id, const char *meta_id, const char 
                           uint64_t last_watched) {
     if (!video_id || !meta_id) return 0;
     Progress *p = (Progress *)progress_get(video_id);
-    if (p && !p->next_up && p->last_watched >= last_watched) return 0;
+    if (p && !p->next_up && (p->dirty || p->last_watched >= last_watched)) return 0;
     char label[32];
     int has_ep = season >= 0 && episode >= 0;
     if (has_ep) snprintf(label, sizeof(label), "S%dE%d", season, episode);
@@ -296,11 +364,24 @@ void progress_set_info(const char *meta_id, const char *name, const char *poster
     }
 }
 
+int progress_is_resumable(const Progress *p) {
+    return p && p->position_ms >= 5000 &&
+           (!p->duration_ms || p->position_ms < p->duration_ms * 95 / 100);
+}
+
+int progress_is_current_episode(const char *meta_id, const char *video_id) {
+    const Progress *p = progress_latest_for_meta(meta_id);
+    return p && video_id && p->video_id && !strcmp(p->video_id, video_id) &&
+           !p->removed && !p->next_up && progress_is_resumable(p);
+}
+
 static int is_unfinished(const Progress *p) {
-    if (p->next_up) return 1;
-    if (p->position_ms < 30 * 1000) return 0;
-    if (p->duration_ms > 0 && p->position_ms > p->duration_ms * 95 / 100) return 0;
-    return 1;
+    int season = -1, episode = -1;
+    if (p->type && !strcmp(p->type, "series")) {
+        if (!p->episode_label || sscanf(p->episode_label, "S%dE%d", &season, &episode) != 2)
+            video_id_episode(p->video_id, &season, &episode);
+    }
+    return (p->next_up || progress_is_resumable(p)) && !watched_has(p->meta_id, season, episode);
 }
 
 int progress_continue_list(const Progress **out, int max) {
@@ -350,6 +431,7 @@ void libmeta_copy(LibMeta *d, const LibMeta *s) {
     d->genres_json = xstrdup(s->genres_json);
     d->imdb_rating = s->imdb_rating;
     d->added_at = s->added_at;
+    d->runtime_minutes = s->runtime_minutes;
 }
 
 void libmeta_free(LibMeta *m) {
@@ -393,6 +475,7 @@ static void meta_read(const JNode *e, LibMeta *m) {
     JNode *r = json_get(e, "imdb_rating");
     m->imdb_rating = r && r->type == J_NUM ? r->num : -1;
     m->added_at = (uint64_t)json_num(e, "added_at", 0);
+    m->runtime_minutes = (int)json_num(e, "runtime_minutes", 0);
 }
 
 static void meta_write(StrBuf *b, const LibMeta *m) {
@@ -407,6 +490,7 @@ static void meta_write(StrBuf *b, const LibMeta *m) {
     if (m->genres_json && m->genres_json[0] == '[') sb_printf(b, ",\"genres\":%s", m->genres_json);
     if (m->imdb_rating >= 0) sb_printf(b, ",\"imdb_rating\":%.1f", m->imdb_rating);
     if (m->added_at) sb_printf(b, ",\"added_at\":%" PRIu64, m->added_at);
+    if (m->runtime_minutes > 0) sb_printf(b, ",\"runtime_minutes\":%d", m->runtime_minutes);
 }
 void library_meta_json(StrBuf *b, const LibMeta *m) { meta_write(b, m); }
 
@@ -458,7 +542,7 @@ void library_load(void) {
 }
 
 void library_save(void) {
-    ensure_dir(DATA_DIR);
+    ensure_store_dir();
     StrBuf b = { 0 };
     sb_append(&b, "[\n");
     for (int i = 0; i < g_nlib; i++) {
@@ -502,7 +586,7 @@ static void ops_save(void) {
     }
     sb_append(&b, "]\n");
     char *path = data_path("library_pending.json");
-    if (path && b.s) { ensure_dir(DATA_DIR); file_write_all(path, b.s, b.len); }
+    if (path && b.s) { ensure_store_dir(); file_write_all(path, b.s, b.len); }
     free(path);
     sb_free(&b);
 }
@@ -584,8 +668,10 @@ static void lib_put(const char *id, const char *type, const char *name, const ch
         it->type = xstrdup(type ? type : "movie");
         it->name = xstrdup(name ? name : id);
         it->poster = xstrdup(poster);
+        int runtime = it->meta.runtime_minutes;
         libmeta_free(&it->meta);
         libmeta_copy(&it->meta, meta);
+        if (!it->meta.runtime_minutes) it->meta.runtime_minutes = runtime;
         return;
     }
     if (g_nlib == MAX_LIBRARY) return;
@@ -611,9 +697,19 @@ static void lib_remove(const char *id) {
 }
 
 void library_replace_items(const LibraryItem *items, int n) {
+    int runtimes[MAX_LIBRARY] = { 0 };
+    if (n > MAX_LIBRARY) n = MAX_LIBRARY;
+    for (int i = 0; i < n; i++) {
+        const LibraryItem *existing = items[i].id ? library_get(items[i].id) : NULL;
+        if (existing) runtimes[i] = existing->meta.runtime_minutes;
+    }
     library_free_all();
-    for (int i = n - 1; i >= 0; i--) /* input newest first; storage oldest first */
-        if (items[i].id) lib_put(items[i].id, items[i].type, items[i].name, items[i].poster, &items[i].meta);
+    for (int i = n - 1; i >= 0; i--) { /* input newest first; storage oldest first */
+        if (!items[i].id) continue;
+        LibMeta meta = items[i].meta;
+        if (!meta.runtime_minutes) meta.runtime_minutes = runtimes[i];
+        lib_put(items[i].id, items[i].type, items[i].name, items[i].poster, &meta);
+    }
     for (int i = 0; i < g_nops; i++) {
         if (g_ops[i].add) lib_put(g_ops[i].id, g_ops[i].type, g_ops[i].name, g_ops[i].poster, &g_ops[i].meta);
         else lib_remove(g_ops[i].id);
@@ -739,10 +835,133 @@ void settings_set(const char *key, const char *value) {
 #define MAX_WATCHED 4000
 static char *g_watched[MAX_WATCHED];
 static int g_nwatched = 0;
+static char *g_watch_titles[MAX_WATCHED];
+static char *g_watch_title_keys[MAX_WATCHED];
+static int g_nwatch_titles;
+static int g_watch_titles_dirty, g_watch_changes_dirty;
+static WatchedChange g_watch_changes[MAX_WATCHED];
+static int g_nwatch_changes;
+static void watched_save(void);
+static char *watched_key(const char *meta_id, int season, int episode);
+static int watched_apply(const char *meta_id, const WatchedItem *items, int count, int watched);
+
+static void watched_change_clear(WatchedChange *change) {
+    free(change->meta_id);
+    free(change->type);
+    free(change->title);
+}
+
+static int same_watch(const WatchedChange *a, const WatchedChange *b) {
+    return a->season == b->season && a->episode == b->episode && !strcmp(a->meta_id, b->meta_id);
+}
+
+void watched_queue(const char *meta_id, const char *type, const char *title,
+                   const WatchedItem *items, int count, int watched) {
+    for (int i = 0; meta_id && type && i < count; i++) {
+        WatchedChange change = { .meta_id = (char *)meta_id, .season = items[i].season, .episode = items[i].episode };
+        if (!strcmp(type, "series") && (change.season < 0 || change.episode < 0)) continue;
+        int index = 0;
+        while (index < g_nwatch_changes && !same_watch(&change, &g_watch_changes[index])) index++;
+        if (index >= MAX_WATCHED) break;
+        WatchedChange *existing = &g_watch_changes[index];
+        change.meta_id = xstrdup(meta_id);
+        change.type = xstrdup(type);
+        change.title = xstrdup(title ? title : "");
+        change.watched = watched;
+        change.changed_at = epoch_ms();
+        if (index == g_nwatch_changes) g_nwatch_changes++;
+        else {
+            if (change.changed_at <= existing->changed_at) change.changed_at = existing->changed_at + 1;
+            watched_change_clear(existing);
+        }
+        *existing = change;
+    }
+    watched_apply(meta_id, items, count, watched);
+    if (watched) for (int i = 0; i < count; i++) {
+        char *key = watched_key(meta_id, items[i].season, items[i].episode);
+        watched_note_title(key, title);
+        free(key);
+    }
+    watched_save();
+    watched_flush_titles();
+}
+
+int watched_pending(WatchedChange *out, int max) {
+    int count = g_nwatch_changes < max ? g_nwatch_changes : max;
+    if (!out) return count;
+    for (int i = 0; i < count; i++) {
+        out[i] = g_watch_changes[i];
+        out[i].meta_id = xstrdup(g_watch_changes[i].meta_id);
+        out[i].type = xstrdup(g_watch_changes[i].type);
+        out[i].title = xstrdup(g_watch_changes[i].title);
+    }
+    return count;
+}
+
+const WatchedChange *watched_pending_at(int index) {
+    return index >= 0 && index < g_nwatch_changes ? &g_watch_changes[index] : NULL;
+}
+
+void watched_ack(const WatchedChange *changes, int count) {
+    for (int i = 0; i < count; i++)
+        for (int j = 0; j < g_nwatch_changes; j++) {
+            WatchedChange *pending = &g_watch_changes[j];
+            if (!same_watch(&changes[i], pending) || changes[i].changed_at != pending->changed_at) continue;
+            watched_change_clear(pending);
+            *pending = g_watch_changes[--g_nwatch_changes];
+            break;
+        }
+    if (count) watched_save();
+}
+
+void watched_changes_free(WatchedChange *changes, int count) {
+    for (int i = 0; i < count; i++) watched_change_clear(&changes[i]);
+    free(changes);
+}
 
 static char *watched_key(const char *meta_id, int season, int episode) {
     if (season >= 0 && episode >= 0) return str_printf("%s_s%de%d", meta_id, season, episode);
     return xstrdup(meta_id);
+}
+
+const char *watched_recent_title(const char *key) {
+    for (int i = 0; i < g_nwatch_titles; i++)
+        if (!strcmp(g_watch_title_keys[i], key)) return g_watch_titles[i];
+    return NULL;
+}
+
+void watched_note_title(const char *key, const char *title) {
+    if (!key || !title || !*title) return;
+    int i = 0;
+    while (i < g_nwatch_titles && strcmp(g_watch_title_keys[i], key)) i++;
+    if (i == MAX_WATCHED) return;
+    if (i == g_nwatch_titles) {
+        char *copy = xstrdup(key);
+        if (!copy) return;
+        g_watch_title_keys[g_nwatch_titles++] = copy;
+    }
+    if (g_watch_titles[i] && !strcmp(g_watch_titles[i], title)) return;
+    char *copy = xstrdup(title);
+    if (!copy) return;
+    free(g_watch_titles[i]);
+    g_watch_titles[i] = copy;
+    g_watch_titles_dirty = 1;
+}
+
+void watched_flush_titles(void) {
+    if (!g_watch_titles_dirty) return;
+    StrBuf out = { 0 };
+    sb_append(&out, "{");
+    for (int i = 0; i < g_nwatch_titles; i++) {
+        char *key = json_escape(g_watch_title_keys[i]), *title = json_escape(g_watch_titles[i]);
+        sb_printf(&out, "%s%s:%s", i ? "," : "", key, title);
+        free(key); free(title);
+    }
+    sb_append(&out, "}");
+    char *path = data_path("watched-titles.json");
+    if (path && out.s && file_write_all(path, out.s, out.len) == 0) g_watch_titles_dirty = 0;
+    free(path);
+    sb_free(&out);
 }
 
 static void watched_save(void) {
@@ -753,9 +972,18 @@ static void watched_save(void) {
         sb_printf(&b, "%s%s", i ? "," : "", k);
         free(k);
     }
+    for (int i = 0; i < g_nwatch_changes; i++) {
+        const WatchedChange *change = &g_watch_changes[i];
+        char *id = json_escape(change->meta_id), *type = json_escape(change->type), *title = json_escape(change->title);
+        sb_printf(&b, "%s{\"id\":%s,\"type\":%s,\"title\":%s,\"season\":%d,\"episode\":%d,"
+                      "\"watched\":%d,\"changed_at\":%" PRIu64 "}",
+                  i || g_nwatched ? "," : "", id, type, title, change->season, change->episode,
+                  change->watched, change->changed_at);
+        free(id); free(type); free(title);
+    }
     sb_append(&b, "]\n");
     char *path = data_path("watched.json");
-    if (path && b.s) { ensure_dir(DATA_DIR); file_write_all(path, b.s, b.len); }
+    if (path && b.s) { ensure_store_dir(); file_write_all(path, b.s, b.len); }
     free(path);
     sb_free(&b);
 }
@@ -767,6 +995,25 @@ static void watched_clear(void) {
 
 void watched_load(void) {
     watched_clear();
+    g_watch_changes_dirty = 0;
+    for (int i = 0; i < g_nwatch_titles; i++) {
+        free(g_watch_title_keys[i]);
+        free(g_watch_titles[i]);
+        g_watch_titles[i] = NULL;
+    }
+    g_nwatch_titles = 0;
+    char *titles_path = data_path("watched-titles.json");
+    size_t titles_len = 0;
+    char *titles_text = titles_path ? file_read_all(titles_path, &titles_len) : NULL;
+    JNode *titles = titles_text ? json_parse(titles_text, titles_len) : NULL;
+    for (JNode *entry = titles && titles->type == J_OBJ ? titles->child : NULL; entry; entry = entry->next)
+        if (entry->type == J_STR) watched_note_title(entry->key, entry->str);
+    json_free(titles);
+    free(titles_path);
+    free(titles_text);
+    g_watch_titles_dirty = 0;
+    for (int i = 0; i < g_nwatch_changes; i++) watched_change_clear(&g_watch_changes[i]);
+    g_nwatch_changes = 0;
     char *path = data_path("watched.json");
     size_t len = 0;
     char *txt = path ? file_read_all(path, &len) : NULL;
@@ -774,8 +1021,17 @@ void watched_load(void) {
     if (!txt) return;
     JNode *root = json_parse(txt, len);
     free(txt);
-    for (JNode *e = root && root->type == J_ARR ? root->child : NULL; e && g_nwatched < MAX_WATCHED; e = e->next)
-        if (e->type == J_STR) g_watched[g_nwatched++] = xstrdup(e->str);
+    for (JNode *e = root && root->type == J_ARR ? root->child : NULL; e; e = e->next) {
+        if (e->type == J_STR && g_nwatched < MAX_WATCHED) g_watched[g_nwatched++] = xstrdup(e->str);
+        if (e->type != J_OBJ || g_nwatch_changes == MAX_WATCHED) continue;
+        const char *id = json_str(e, "id"), *type = json_str(e, "type");
+        if (!id || !type) continue;
+        g_watch_changes[g_nwatch_changes++] = (WatchedChange){
+            xstrdup(id), xstrdup(type), xstrdup(json_str(e, "title")),
+            (int)json_num(e, "season", -1), (int)json_num(e, "episode", -1),
+            (int)json_num(e, "watched", 0), (uint64_t)json_num(e, "changed_at", 0)
+        };
+    }
     json_free(root);
 }
 
@@ -797,15 +1053,88 @@ void watched_replace(char **keys, int n) {
     }
     watched_clear();
     for (int i = 0; i < nk; i++) g_watched[g_nwatched++] = keep[i];
+    for (int i = 0; i < g_nwatch_changes; i++) {
+        WatchedChange *change = &g_watch_changes[i];
+        WatchedItem item = { change->season, change->episode };
+        watched_apply(change->meta_id, &item, 1, change->watched);
+    }
     watched_save();
 }
 
+static int watched_apply(const char *meta_id, const WatchedItem *items, int count, int watched) {
+    int changed = 0;
+    for (int n = 0; meta_id && items && n < count; n++) {
+        char *k = watched_key(meta_id, items[n].season, items[n].episode);
+        if (!k) continue;
+        if (watched) {
+            if (!watched_has_key(k) && g_nwatched < MAX_WATCHED) {
+                memmove(&g_watched[1], &g_watched[0], (size_t)g_nwatched * sizeof g_watched[0]);
+                g_watched[0] = k;
+                g_nwatched++;
+                changed = 1;
+                continue;
+            }
+        } else {
+            for (int i = 0; i < g_nwatched;) {
+                if (strcmp(g_watched[i], k) == 0) {
+                    free(g_watched[i]);
+                    memmove(&g_watched[i], &g_watched[i + 1],
+                            sizeof(g_watched[0]) * (size_t)(g_nwatched - i - 1));
+                    g_nwatched--;
+                    changed = 1;
+                } else i++;
+            }
+        }
+        free(k);
+    }
+    return changed;
+}
+
+void watched_merge_change(const char *id, int season, int episode, int watched) {
+    WatchedChange key = { .meta_id = (char *)id, .season = season, .episode = episode };
+    for (int i = 0; i < g_nwatch_changes; i++)
+        if (same_watch(&key, &g_watch_changes[i])) return;
+    WatchedItem item = { season, episode };
+    if (watched_apply(id, &item, 1, watched)) g_watch_changes_dirty = 1;
+}
+
+void watched_flush_changes(void) {
+    if (g_watch_changes_dirty) {
+        watched_save();
+        g_watch_changes_dirty = 0;
+    }
+}
+
+void watched_set_many(const char *meta_id, const WatchedItem *items, int count, int watched) {
+    if (watched_apply(meta_id, items, count, watched)) watched_save();
+}
+
 void watched_add(const char *meta_id, int season, int episode) {
-    char *k = watched_key(meta_id, season, episode);
-    if (!k) return;
-    if (watched_has_key(k) || g_nwatched >= MAX_WATCHED) { free(k); return; }
-    g_watched[g_nwatched++] = k;
-    watched_save();
+    WatchedItem item = { season, episode };
+    watched_set_many(meta_id, &item, 1, 1);
+}
+
+int watched_recent(const char **keys, int max) {
+    int count = g_nwatched < max ? g_nwatched : max;
+    for (int i = 0; i < count; i++) keys[i] = g_watched[i];
+    return count;
+}
+
+int watched_recent_episode(const char *meta_id, WatchedItem *episode) {
+    if (!meta_id || !*meta_id || !episode) return 0;
+    size_t len = strlen(meta_id);
+    for (int i = 0; i < g_nwatched; i++) {
+        const char *key = g_watched[i];
+        WatchedItem item;
+        int end = 0;
+        if (!strncmp(key, meta_id, len) &&
+            sscanf(key + len, "_s%de%d%n", &item.season, &item.episode, &end) == 2 &&
+            !key[len + end] && item.season >= 0 && item.episode >= 0) {
+            *episode = item;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int watched_has(const char *meta_id, int season, int episode) {

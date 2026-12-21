@@ -16,11 +16,12 @@ cat > "$RUN/vn-data/collections.json" <<'JSON'
 {"dirty":false,"collections":[{"id":"sample-1","title":"Weekend Picks","pinToTop":true,"viewMode":"TABBED_GRID","showAllTab":true,"folders":[
  {"id":"f1","title":"Popular Movies","coverImageUrl":"https://images.metahub.space/background/medium/tt1375666/img","tileShape":"LANDSCAPE","hideTitle":false,"catalogSources":[{"addonId":"com.linvo.cinemeta","type":"movie","catalogId":"top"}]},
  {"id":"f2","title":"Top Rated Series","coverImageUrl":"https://images.metahub.space/background/medium/tt0903747/img","tileShape":"LANDSCAPE","hideTitle":false,"catalogSources":[{"addonId":"com.linvo.cinemeta","type":"series","catalogId":"imdbRating"}]},
- {"id":"f3","title":"Movie Night","coverImageUrl":"https://images.metahub.space/background/medium/tt0111161/img","tileShape":"LANDSCAPE","hideTitle":false,"catalogSources":[{"addonId":"com.linvo.cinemeta","type":"movie","catalogId":"imdbRating"},{"addonId":"com.linvo.cinemeta","type":"movie","catalogId":"top"}]}]}]}
+ {"id":"f3","title":"Movie Night","coverImageUrl":"https://images.metahub.space/background/medium/tt0111161/img","tileShape":"LANDSCAPE","hideTitle":false,"catalogSources":[{"addonId":"com.linvo.cinemeta","type":"movie","catalogId":"imdbRating"},{"addonId":"com.linvo.cinemeta","type":"movie","catalogId":"top"}]},
+ {"id":"f4","title":"Something for everyone","coverImageUrl":"https://images.metahub.space/background/medium/tt0944947/img","tileShape":"LANDSCAPE","hideTitle":false,"catalogSources":[{"addonId":"com.linvo.cinemeta","type":"movie","catalogId":"top"},{"addonId":"com.linvo.cinemeta","type":"series","catalogId":"top"}]}]}]}
 JSON
 # the About page's download count, as the app would have cached it (GitHub rate-limits anonymous calls)
-DL=$(gh api "repos/Israel-SQlr/vitanuvio/releases?per_page=100" --jq '[.[].assets[].download_count] | add // 0' 2>/dev/null || echo 0)
-TAG=$(gh api "repos/Israel-SQlr/vitanuvio/releases?per_page=1" --jq '.[0].tag_name' 2>/dev/null || echo "")
+DL=$(gh api "repos/iSQlr/vitanuvio/releases?per_page=100" --jq '[.[].assets[].download_count] | add // 0' 2>/dev/null || echo 0)
+TAG=$(gh api "repos/iSQlr/vitanuvio/releases?per_page=1" --jq '.[0].tag_name' 2>/dev/null || echo "")
 printf '{"about.downloads":"%s","about.latest":"%s"}\n' "$DL" "$TAG" > "$RUN/vn-data/settings.json"
 shot() {   # name, env...
   name="$1"; shift
@@ -75,3 +76,6 @@ p = sys.argv[1]; d = json.load(open(p)); d["home.layout"] = sys.argv[2]; d.pop("
 PY
   shot "layout${L%%:*}" VN_SHOTS="700:../${L#*:}.png"
 done
+# a folder that mixes movies and series, on its Series tab; then the profile switcher (demo profiles, no sign-in)
+shot folder_tabs VN_SHOTS="1500:../39_folder_series.png" VN_KEYS="700:right 710:right 720:right 1200:confirm 1420:up 1440:right 1450:right 1480:down"
+shot profiles VN_DEMO_PROFILES="Israel:#7C5CFF,Kids:#2EA043,Thandi:#D29922" VN_SHOTS="760:../40_switch_profile.png" VN_KEYS="720:start"

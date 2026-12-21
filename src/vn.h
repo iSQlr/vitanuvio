@@ -17,11 +17,13 @@ extern int g_addons_version;      /* bumps when the list or a manifest changes *
 extern int g_manifests_pending;
 
 void reg_load(void);
+void reg_reload(void);   /* after the store switched profile */
 void reg_save(void);
 Addon *reg_by_url(const char *manifest_url);
 void reg_install(const char *input_url);   /* validates in the background, toasts the result */
 void reg_remove(int index);
 void reg_move(int index, int delta);
+void reg_set_enabled(int index, int enabled);
 void app_addons_set_urls(char **urls, int n); /* from account sync */
 
 typedef struct {
@@ -38,7 +40,22 @@ typedef struct {
     char *video_id, *ep_label, *ep_title;
     char **q_ids, **q_labels, **q_titles;   /* following episodes */
     int nq;
+    int tonight;
+    int fast_resume, direct_provider, live_tv, channel_ring;
+    int release_year;
+    uint64_t recovery_ms, sleep_until;
 } PlayCtx;
+int vn_recovery_load(PlayCtx *ctx, char **addon, int *started);
+void vn_recovery_save(const PlayCtx *ctx, const char *addon, uint64_t position, int started);
+void vn_recovery_clear(void);
+uint64_t vn_stream_identity(const Stream *stream);
+void vn_export_playback_report(void);
+int vn_episode_watched(const char *meta_id, const char *video_id, int season, int episode);
+char *vn_media_state_path(const char *kind, const char *id);
+int tonight_add(const PlayCtx *ctx);
+int tonight_count(void);
+const PlayCtx *tonight_at(int index);
+int tonight_take(int index, PlayCtx *ctx);
 #define PLAYCTX_MAX_QUEUE 64
 void playctx_copy(PlayCtx *dst, const PlayCtx *src);
 void playctx_clear(PlayCtx *c);
@@ -62,7 +79,16 @@ void vn_strip_symbols(char *s);   /* remove emoji / pictographs, tidy spaces */
 void img_init(void);
 void img_pump(void);                               /* once per frame, main thread */
 const AsImage *img_get(const char *url, int max_side);   /* NULL until loaded */
+const AsImage *img_circle(const char *url, int diameter, float *fade);   /* cropped to a disc */
 int img_state(const char *url, int max_side);      /* 1 ready, 0 loading, -1 failed/none */
+void img_playback(int active);
+void vn_resume_channel(int sports);
+void vn_channel_result(const char *name, int success, int struggling);
+void vn_channel_favourite(const char *name);
+int vn_channel_delay(const char *name);
+void vn_channel_set_delay(const char *name, int delay);
+int vn_channel_saved(const char *name);
+int vn_channel_limit(const char *name);
 void img_clear(void);                              /* free every texture (before playback) */
 /* Art for a cover: image if ready, else Astro's placeholder for the title. */
 AsArt vn_art(const char *url, int max_side, const char *title, const char *meta);
@@ -83,6 +109,7 @@ typedef struct VnScreen VnScreen;
 struct VnScreen {
     void (*frame)(VnScreen *s);      /* input + drawing for one frame */
     void (*resume)(VnScreen *s);     /* became the top screen again (optional) */
+    void (*close)(VnScreen *s);      /* immediate cleanup when removed from the stack */
     void (*destroy)(VnScreen *s);    /* free owned data (not the struct) */
     int refs;                        /* outstanding async jobs */
     int closed;
@@ -101,11 +128,26 @@ void vn_request_exit(void);
 int vn_should_exit(void);
 
 VnScreen *scr_main_create(void);    /* tabs: Home, Search, My List, Add-ons, Account */
+VnScreen *scr_main_create_at(int tab, const char *home_type);
+void vn_movietv_tab(AsGrid *grid, int input);
+VnScreen *scr_profiles_create(int at_start);   /* "Who's watching?" */
+/* A Nuvio profile's avatar: its picture, else its initial on its colour. */
+void vn_profile_avatar(int pos, float cx, float cy, float rad, float alpha);
 VnScreen *scr_details_create(const char *type, const char *id, const char *name, const char *poster);
 VnScreen *scr_folder_create(const char *coll_id, const char *folder_id);
 /* Poster grid of items in area. Returns the item chosen this frame (✕ / tap), -1 none;
  * *long_press gets an item long-pressed or □ pressed on (-1 none). */
 int vn_poster_grid(AsId id, AsRect area, const MetaPreview *items, int n, AsGrid *g, bool input, int cols, int *long_press);
+#define VN_MOVIEBOX_NAME "StreamPlay · MovieBox"
+int vn_moviebox_supports(const PlayCtx *ctx);
+int vn_moviebox_find(const PlayCtx *ctx, StreamList *out);
+#define VN_ANIZONE_NAME "StreamPlay · AniZone"
+int vn_anizone_installed(void);
+int vn_anizone_supports(const PlayCtx *ctx);
+int vn_anizone_find(const PlayCtx *ctx, StreamList *out);
+int vn_fmovies_supports(const PlayCtx *ctx);
+int vn_fmovies_alpha_mode(void);
+int vn_fmovies_find(const PlayCtx *ctx, int alpha, StreamList *out);
 VnScreen *scr_streams_create(const PlayCtx *ctx, const char *binge, const char *addon, int autoplay);
 VnScreen *scr_player_create(const StreamList *streams, int index, const PlayCtx *ctx);
 
@@ -113,13 +155,20 @@ VnScreen *scr_player_create(const StreamList *streams, int index, const PlayCtx 
 void vn_back_title(AsRect bar, const char *title, const char *meta); /* "○ title · meta" top bar */
 void vn_status(float right, float cy);   /* clock + battery % + battery icon */
 
-#define VN_VERSION "1.0.2"
-#define VN_AUTHOR "Israel Sekhwela"
-#define VN_REPO_URL "https://github.com/Israel-SQlr/vitanuvio"
-#define VN_DONATE_URL "https://paypal.me/IsraelSQlr"
+#define VN_VERSION "1.0.4"
+#define VN_AUTHOR "iSQlr"
+#define VN_REPO_URL "https://github.com/iSQlr/vitanuvio"
+#define VN_DONATE_URL "https://ko-fi.com/isqlr"
 
 /* Scrollable list of rows in area. Returns the row chosen this frame (✕ or tap), else -1.
  * *cycle (may be NULL) gets -1 / +1 when Left / Right is pressed on the focused row. */
+typedef struct VnLive VnLive;
+void vn_cricfy_tab(VnLive **slot, bool input);
+void vn_live_tab(VnLive **live, VnScreen *owner, bool input);
+int vn_live_direct(const VnLive *live);
+int vn_live_modal(const VnLive *live);
+void vn_live_leave(VnLive *live);
+void vn_live_free(VnLive *live);
 int vn_list(AsId id, AsRect area, const AsRowSpec *rows, int n, AsList *l, bool input, int *cycle);
 
 /* A centred picker sheet: title + options; draw it last each frame. */
@@ -172,12 +221,16 @@ const char *up_message(void);       /* last error */
 const char *up_file(void);          /* where the downloaded VPK is saved */
 int up_launch_installer(void);      /* save state and open VitaShell (0 ok) */
 int vn_version_newer(const char *a, const char *b);
+VnScreen *scr_tonight_create(void);
+void vn_download_tick(void);
+void vn_download_episode(const PlayCtx *ctx, const char *preferred_addon, int wifi_only);
+VnScreen *scr_downloads_create(void);
 VnScreen *scr_updates_create(void);   /* Settings › Updates */
 /* QR code for text, drawn dark-on-white filling r (square) */
 void vn_qr(const char *text, AsRect r);
 
 /* the root screen's tabs */
-enum { TAB_HOME, TAB_SEARCH, TAB_LIST, TAB_SETTINGS, TAB_COUNT };
+enum { TAB_HOME, TAB_SEARCH, TAB_LIST, TAB_SETTINGS, TAB_MOVIETV, TAB_COUNT };
 void vn_settings_tab(bool input);    /* Settings tab body (scr_settings.c) */
 void vn_apply_appearance(void);      /* theme + clock from settings */
 const char *vn_type_label(const char *type);

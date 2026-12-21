@@ -119,7 +119,7 @@ static void check_feed(CheckJob *j) {
     char *data = NULL;
     size_t len = 0;
     static const HttpHeader UA[] = { { "User-Agent", "VitaNuvio" } };
-    if (http_get("https://github.com/Israel-SQlr/vitanuvio/releases.atom", UA, 1, &data, &len, 2 * 1024 * 1024) != 200 || !data) { free(data); return; }
+    if (http_get("https://github.com/iSQlr/vitanuvio/releases.atom", UA, 1, &data, &len, 2 * 1024 * 1024) != 200 || !data) { free(data); return; }
     const char *p = data;
     while ((p = strstr(p, "<entry>")) != NULL) {
         const char *end = strstr(p, "</entry>");
@@ -133,7 +133,7 @@ static void check_feed(CheckJob *j) {
             tag[n] = 0;
             if (n && (!j->tag[0] || vn_version_newer(tag, j->tag))) {
                 snprintf(j->tag, sizeof j->tag, "%s", tag);
-                snprintf(j->url, sizeof j->url, "https://github.com/Israel-SQlr/vitanuvio/releases/download/%s/VitaNuvio.vpk", tag);
+                snprintf(j->url, sizeof j->url, "https://github.com/iSQlr/vitanuvio/releases/download/%s/VitaNuvio.vpk", tag);
                 j->size = 0;   /* unknown here; the download is still checked to be a VPK */
                 const char *c = strstr(p, "<content");
                 c = c && c < end ? strchr(c, '>') : NULL;
@@ -152,7 +152,7 @@ static void check_work(void *ud) {
     CheckJob *j = ud;
     char *data = NULL;
     size_t len = 0;
-    j->api_status = http_get("https://api.github.com/repos/Israel-SQlr/vitanuvio/releases?per_page=30", GH, 2, &data, &len, 2 * 1024 * 1024);
+    j->api_status = http_get("https://api.github.com/repos/iSQlr/vitanuvio/releases?per_page=30", GH, 2, &data, &len, 2 * 1024 * 1024);
     if (j->api_status == 200 && data) {
         JNode *r = json_parse(data, len);
         if (r && r->type == J_ARR) {

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                            */
@@ -85,6 +86,7 @@ char *addon_base_from_manifest(const char *manifest_url) {
 Addon *addon_new(const char *manifest_url) {
     Addon *a = calloc(1, sizeof(Addon));
     if (!a) return NULL;
+    a->enabled = 1;
     a->manifest_url = xstrdup(manifest_url);
     a->base_url = addon_base_from_manifest(manifest_url);
     a->name = xstrdup(manifest_url);
@@ -241,7 +243,7 @@ void addon_free(Addon *a) {
 }
 
 int addon_supports(const Addon *a, const char *resource, const char *type, const char *id) {
-    if (!a || !a->loaded) return 0;
+    if (!a || !a->enabled || !a->loaded) return 0;
     for (int i = 0; i < a->nres; i++) {
         const AddonResource *r = &a->res[i];
         if (!r->name || strcmp(r->name, resource) != 0) continue;
@@ -359,6 +361,14 @@ static int video_cmp(const void *a, const void *b) {
     return 0;
 }
 
+static int valid_youtube_id(const char *id) {
+    if (!id || !*id || strlen(id) > 64) return 0;
+    for (const char *p = id; *p; p++)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '-')) return 0;
+    return 1;
+}
+
 Meta *meta_parse(const char *json, unsigned long len) {
     JNode *root = json_parse(json, len);
     JNode *m = json_get(root, "meta");
@@ -384,6 +394,20 @@ Meta *meta_parse(const char *json, unsigned long len) {
     if (!meta->genres) meta->genres = join_strings(json_arr(m, "genre"), 4);
     meta->rating = rating_str(m);
     meta->cast = join_strings(json_arr(m, "cast"), 4);
+    JNode *trailers = json_arr(m, "trailerStreams");
+    const char *trailer_id = NULL;
+    for (JNode *t = trailers ? trailers->child : NULL; t; t = t->next) {
+        const char *id = json_str(t, "ytId");
+        if (valid_youtube_id(id)) { trailer_id = id; break; }
+    }
+    if (!trailer_id) {
+        trailers = json_arr(m, "trailers");
+        for (JNode *t = trailers ? trailers->child : NULL; t; t = t->next) {
+            const char *id = json_str(t, "source");
+            if (valid_youtube_id(id)) { trailer_id = id; break; }
+        }
+    }
+    if (trailer_id) meta->trailer_id = xstrdup(trailer_id);
 
     JNode *vids = json_arr(m, "videos");
     if (vids && vids->len > 0) {
@@ -417,6 +441,7 @@ void meta_free(Meta *m) {
     free(m->id); free(m->type); free(m->name); free(m->poster); free(m->background);
     free(m->description); free(m->release); free(m->runtime); free(m->genres);
     free(m->rating); free(m->cast); free(m->logo);
+    free(m->trailer_id);
     for (int i = 0; i < m->nvideos; i++) {
         Video *v = &m->videos[i];
         free(v->id); free(v->title); free(v->overview); free(v->released); free(v->thumbnail);
@@ -428,11 +453,12 @@ void meta_free(Meta *m) {
 /* ------------------------------------------------------------------ */
 /* streams                                                            */
 
-Compat stream_compat(const char *text, int not_web_ready, int *quality_out) {
-    static const char *bad[] = { "hevc", "x265", "h265", "h.265", "10bit", "10-bit", "hdr",
-                                 "dolby vision", "dovi", "av1", ".mkv", "mkv", "2160p", "4k",
-                                 "uhd", "remux", "vp9", "xvid", "divx", ".avi", ".webm" };
-    static const char *good[] = { ".mp4", "x264", "h264", "h.264", "avc", "mp4" };
+static int str_ends_with_ci(const char *s, const char *suf) {
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && strcasecmp(s + a - b, suf) == 0;
+}
+
+int stream_label_quality(const char *text) {
     int q = 0;
     if (str_icontains(text, "2160p") || str_icontains(text, "4k")) q = 2160;
     else if (str_icontains(text, "1080p")) q = 1080;
@@ -440,7 +466,30 @@ Compat stream_compat(const char *text, int not_web_ready, int *quality_out) {
     else if (str_icontains(text, "576p")) q = 576;
     else if (str_icontains(text, "480p")) q = 480;
     else if (str_icontains(text, "360p")) q = 360;
+    return q;
+}
+
+Compat stream_compat(const char *text, int not_web_ready, int *quality_out) {
+    static const char *bad[] = { "hevc", "x265", "h265", "h.265", "10bit", "10-bit", "hdr",
+                                 "dolby vision", "dovi", "av1", ".mkv", "mkv", "2160p", "4k",
+                                 "uhd", "remux", "vp9", "xvid", "divx", ".avi", ".webm" };
+    static const char *good[] = { "x264", "h264", "h.264", "avc" };
+    int q = stream_label_quality(text);
     if (quality_out) *quality_out = q;
+    /* HLS / DASH / MPEG-TS: played by the H.264 engine, which picks a variant the Vita can take,
+     * so only the codec matters (and the label's quality doesn't limit it) */
+    static const char *codec_bad[] = { "hevc", "x265", "h265", "h.265", "10bit", "10-bit", "dolby vision", "dovi", "av1", "vp9", "mpeg2", "mpeg-2" };
+    int manifest = str_icontains(text, ".m3u8") || str_icontains(text, "hls") ||
+                   str_icontains(text, ".mpd") || str_icontains(text, "format=mpd");
+    if (manifest || str_icontains(text, ".ts?") || str_ends_with_ci(text, ".ts")) {
+        for (int i = 0; i < ARRAY_LEN(codec_bad); i++)
+            if (str_icontains(text, codec_bad[i])) return COMPAT_UNLIKELY;
+        if (manifest) {
+            if (quality_out) *quality_out = 0;
+            return COMPAT_LIKELY;
+        }
+        return q > 1080 ? COMPAT_UNLIKELY : COMPAT_LIKELY;
+    }
     for (int i = 0; i < ARRAY_LEN(bad); i++)
         if (str_icontains(text, bad[i])) return COMPAT_UNLIKELY;
     for (int i = 0; i < ARRAY_LEN(good); i++)
@@ -472,6 +521,8 @@ int streams_parse(StreamList *out, const char *addon_name, const char *json, uns
         JNode *bh = json_get(s, "behaviorHints");
         int nwr = json_bool(bh, "notWebReady", 0);
         st->binge_group = xstrdup(json_str(bh, "bingeGroup"));
+        st->downloadable = json_bool(bh, "downloadable", json_bool(s, "downloadable", 0));
+        st->filename = xstrdup(json_str(bh, "filename"));
         JNode *ph = json_get(bh, "proxyHeaders");
         JNode *rq = json_get(ph, "request");
         if (rq && rq->type == J_OBJ && rq->len > 0) {
@@ -494,7 +545,7 @@ int streams_parse(StreamList *out, const char *addon_name, const char *json, uns
 }
 
 void stream_free_fields(Stream *s) {
-    free(s->addon_name); free(s->name); free(s->title); free(s->url); free(s->binge_group);
+    free(s->addon_name); free(s->name); free(s->title); free(s->url); free(s->binge_group); free(s->filename);
     for (int i = 0; i < s->nhdr; i++) { free(s->hdr_names[i]); free(s->hdr_values[i]); }
     free(s->hdr_names);
     free(s->hdr_values);
@@ -589,7 +640,8 @@ int addon_fetch_streams(const Addon *a, const char *type, const char *id, Stream
     if (!url) return -1;
     char *body = NULL;
     size_t len = 0;
-    int st = http_get(url, NULL, 0, &body, &len, 6 * 1024 * 1024);
+    const HttpHeader fresh = { "Cache-Control", "no-cache" };
+    int st = http_get(url, &fresh, 1, &body, &len, 6 * 1024 * 1024);
     free(url);
     int r = -1;
     if (st == 200 && body) r = streams_parse(out, a->name, body, len);

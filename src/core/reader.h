@@ -12,6 +12,7 @@ typedef struct Reader Reader;
  * human-readable reason into err. */
 Reader *reader_open(const char *url, char **hdr_names, char **hdr_values, int nhdr,
                     char *err, int errlen);
+Reader *reader_open_file(const char *path, char *err, int errlen);
 int reader_read(Reader *r, uint8_t *buf, uint64_t pos, uint32_t len);
 uint64_t reader_size(Reader *r);
 int reader_is_waiting(Reader *r);  /* playback is blocked on network */

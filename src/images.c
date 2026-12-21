@@ -36,7 +36,14 @@ static Entry g_e[MAX_ENTRIES];
 static unsigned g_frame = 1;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
-static int g_quit;
+static int g_quit, g_playing;
+
+void img_playback(int active) {
+    pthread_mutex_lock(&g_mu);
+    g_playing = active;
+    if (!active) pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+}
 static AsImage *g_free_list[MAX_ENTRIES];
 static int g_nfree;
 
@@ -80,12 +87,20 @@ static uint8_t *shrink(uint8_t *px, int w, int h, int max_side, int *ow, int *oh
     return out;
 }
 
+static int local_download_art(const char *url) {
+    const char *prefix = "file://ux0:data/video/";
+    if (!str_starts_with(url, prefix)) return 0;
+    const char *leaf = url + strlen(prefix);
+    size_t length = strlen(leaf);
+    return length > 4 && !strpbrk(leaf, "/\\:") && !strcmp(leaf + length - 4, ".art");
+}
+
 static void *worker(void *arg) {
     (void)arg;
     for (;;) {
         pthread_mutex_lock(&g_mu);
         Entry *e;
-        while (!g_quit && !(e = next_job())) pthread_cond_wait(&g_cv, &g_mu);
+        while (!g_quit && (g_playing || !(e = next_job()))) pthread_cond_wait(&g_cv, &g_mu);
         if (g_quit) { pthread_mutex_unlock(&g_mu); break; }
         e->st = E_LOADING;
         char *key = xstrdup(e->key), *url = xstrdup(e->url);
@@ -96,18 +111,31 @@ static void *worker(void *arg) {
         size_t len = 0;
         /* metahub & co. send WebP unless asked; JPEG decodes faster */
         static const HttpHeader accept = { "Accept", "image/jpeg,image/png;q=0.9,*/*;q=0.1" };
-        int st = url ? http_get(url, &accept, 1, &data, &len, 8 * 1024 * 1024) : -1;
+        int st = -1;
+        if (url && local_download_art(url)) {
+            data = file_read_all(url + 7, &len);
+            if (data) st = 200;
+        } else if (url) st = http_get(url, &accept, 1, &data, &len, 8 * 1024 * 1024);
+        pthread_mutex_lock(&g_mu);
+        int skip = g_playing || g_frame - e->last > STALE_FRAMES;
+        pthread_mutex_unlock(&g_mu);
         uint8_t *px = NULL;
         int w = 0, h = 0;
-        if (st == 200 && data && len > 16) {
+        if (!skip && st == 200 && data && len > 16) {
             int webp = len > 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4);
             uint8_t *raw = webp ? WebPDecodeRGBA((const uint8_t *)data, len, &w, &h)
                                 : as_rgba_load_mem(data, len, 0, &w, &h);   /* stb_image inside Astro */
             if (raw && w > 0 && h > 0 && w <= 8192 && h <= 8192 && tw > 0) {
-                px = as_rgba_resize(raw, w, h, tw, th, true);
-                if (px) as_rgba_round_corners(px, tw, th, (float)AS_R_MD);
+                int circle = th < 0;   /* img_circle: a tw x tw disc */
+                int oh = circle ? tw : th;
+                px = as_rgba_resize(raw, w, h, tw, oh, true);
+                if (px) as_rgba_round_corners(px, tw, oh, circle ? tw * 0.5f : (float)AS_R_MD);
                 w = tw;
-                h = th;
+                h = oh;
+            } else if (raw && w > 0 && h > 0 && w <= 8192 && h <= 8192 && max_side == 8) {
+                px = as_rgba_resize(raw, w, h, 8, 5, true);
+                w = 8;
+                h = 5;
             } else if (raw && w > 0 && h > 0 && w <= 8192 && h <= 8192) {
                 int nw, nh;
                 uint8_t *s = shrink(raw, w, h, max_side, &nw, &nh);
@@ -125,7 +153,8 @@ static void *worker(void *arg) {
         pthread_mutex_lock(&g_mu);
         Entry *cur = key ? find(key) : NULL;
         if (cur && cur->st == E_LOADING) {
-            if (px) { cur->px = px; cur->w = w; cur->h = h; cur->st = E_DECODED; px = NULL; }
+            if (skip || g_playing) cur->st = E_QUEUED;
+            else if (px) { cur->px = px; cur->w = w; cur->h = h; cur->st = E_DECODED; px = NULL; }
             else cur->st = E_FAILED;
         }
         pthread_mutex_unlock(&g_mu);
@@ -159,7 +188,8 @@ static void entry_free(Entry *e) {
 
 static Entry *lookup_sized(const char *url, int max_side, int tw, int th, int create) {
     if (!url || !*url) return NULL;
-    if (!(str_starts_with(url, "http://") || str_starts_with(url, "https://"))) return NULL;
+    if (!(str_starts_with(url, "http://") || str_starts_with(url, "https://") ||
+          local_download_art(url))) return NULL;
     char key[1200];
     snprintf(key, sizeof(key), "%s#%d#%dx%d", url, max_side, tw, th);
     Entry *e = find(key);
@@ -201,6 +231,19 @@ const AsImage *img_get(const char *url, int max_side) {
     return img;
 }
 
+const AsImage *img_circle(const char *url, int diameter, float *fade) {
+    pthread_mutex_lock(&g_mu);
+    Entry *e = lookup_sized(url, 0, diameter, -1, 1);
+    const AsImage *img = NULL;
+    if (fade) *fade = 0;
+    if (e) {
+        e->last = g_frame;
+        if (e->st == E_READY) { img = e->img; if (fade) *fade = e->fade; }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return img;
+}
+
 int img_state(const char *url, int max_side) {
     pthread_mutex_lock(&g_mu);
     Entry *e = lookup(url, max_side, 0);
@@ -234,7 +277,11 @@ AsArt vn_cover_art(const char *url, int w, int h, const char *title, const char 
 void img_pump(void) {
     for (int i = 0; i < g_nfree; i++) as_image_free(g_free_list[i]);
     g_nfree = 0;
+    pthread_mutex_lock(&g_mu);
     g_frame++;
+    int suspended = g_playing;
+    pthread_mutex_unlock(&g_mu);
+    if (suspended) return;
     int up = 0;
     for (int i = 0; i < MAX_ENTRIES; i++) {
         Entry *e = &g_e[i];

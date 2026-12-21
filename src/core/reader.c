@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #ifdef __vita__
+#include <psp2/io/fcntl.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/threadmgr/lw_cond.h>
 #include <psp2/kernel/threadmgr/lw_mutex.h>
@@ -81,6 +82,12 @@ typedef struct {
 } Slot;
 
 struct Reader {
+    int local_file;
+#ifdef __vita__
+    SceUID local;
+#else
+    FILE *local;
+#endif
     char *url;
     HttpHeader hdrs[MAX_HDR];
     char *hdr_store[MAX_HDR * 2];
@@ -106,6 +113,11 @@ static int is_quit(Reader *r) { return __atomic_load_n(&r->quit, __ATOMIC_ACQUIR
 static void set_quit(Reader *r) { __atomic_store_n(&r->quit, 1, __ATOMIC_RELEASE); }
 
 static void reader_destroy(Reader *r) {
+#ifdef __vita__
+    if (r->local_file && r->local >= 0) sceIoClose(r->local);
+#else
+    if (r->local) fclose(r->local);
+#endif
     if (r->hs) hs_close(r->hs);
     for (int i = 0; i < NSLOTS; i++) free(r->slots[i].data);
     for (int i = 0; i < r->nhdr * 2; i++) free(r->hdr_store[i]);
@@ -253,18 +265,45 @@ static void *fetcher(void *arg) {
     return NULL;
 }
 
-Reader *reader_open(const char *url, char **hdr_names, char **hdr_values, int nhdr,
-                    char *err, int errlen) {
-    Reader *r = calloc(1, sizeof(Reader));
+static Reader *reader_new(char *err, int errlen) {
+    Reader *r = calloc(1, sizeof *r);
     if (!r) { snprintf(err, errlen, "Out of memory"); return NULL; }
     if (rs_init(&r->sync) != 0) {
         snprintf(err, errlen, "Could not create stream lock");
         free(r);
         return NULL;
     }
-    r->url = xstrdup(url);
     r->want = -1;
     r->refs = 1;
+    return r;
+}
+
+Reader *reader_open_file(const char *path, char *err, int errlen) {
+    Reader *r = reader_new(err, errlen);
+    if (!r) return NULL;
+    r->local_file = 1;
+    int64_t size = -1;
+#ifdef __vita__
+    r->local = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (r->local >= 0) size = sceIoLseek(r->local, 0, SCE_SEEK_END);
+#else
+    r->local = fopen(path, "rb");
+    if (r->local && fseeko(r->local, 0, SEEK_END) == 0) size = ftello(r->local);
+#endif
+    if (size <= 0) {
+        snprintf(err, errlen, "Local video could not be read");
+        reader_destroy(r);
+        return NULL;
+    }
+    r->total = (uint64_t)size;
+    return r;
+}
+
+Reader *reader_open(const char *url, char **hdr_names, char **hdr_values, int nhdr,
+                    char *err, int errlen) {
+    Reader *r = reader_new(err, errlen);
+    if (!r) return NULL;
+    r->url = xstrdup(url);
     for (int i = 0; i < nhdr && r->nhdr < MAX_HDR; i++) {
         if (!hdr_names[i] || !hdr_values[i]) continue;
         r->hdr_store[r->nhdr * 2] = xstrdup(hdr_names[i]);
@@ -289,15 +328,17 @@ Reader *reader_open(const char *url, char **hdr_names, char **hdr_values, int nh
     if (!s) {
         if (status > 0) snprintf(err, errlen, "Server returned HTTP %d", status);
         else snprintf(err, errlen, "Could not connect (error 0x%08X)", (unsigned)status);
+        vn_plog("reader: initial request failed, status %d", status);
         reader_destroy(r);
         return NULL;
     }
     if (total == 0) {
         hs_close(s);
-        snprintf(err, errlen, "Live / unknown-length streams (HLS) are not supported");
+        snprintf(err, errlen, "The server didn't say how long this stream is");
         reader_destroy(r);
         return NULL;
     }
+    vn_plog("reader: HTTP %d, content size %llu bytes", status, (unsigned long long)total);
     r->hs = s;
     r->hs_pos = start;
     r->total = total;
@@ -327,6 +368,24 @@ int reader_read(Reader *r, uint8_t *buf, uint64_t pos, uint32_t len) {
     if (!r) return -1;
     uint32_t copied = 0;
     rs_lock(&r->sync);
+    if (r->local_file) {
+        int n = 0;
+        if (is_quit(r)) n = -1;
+        else if (pos < r->total) {
+#ifdef __vita__
+            if (sceIoLseek(r->local, (SceOff)pos, SCE_SEEK_SET) < 0) n = -1;
+            else n = sceIoRead(r->local, buf, len);
+#else
+            if (fseeko(r->local, (off_t)pos, SEEK_SET) != 0) n = -1;
+            else {
+                n = (int)fread(buf, 1, len, r->local);
+                if (!n && ferror(r->local)) n = -1;
+            }
+#endif
+        }
+        rs_unlock(&r->sync);
+        return n;
+    }
     while (copied < len) {
         if (is_quit(r) || r->error) break;
         if (pos >= r->total) break;
@@ -388,6 +447,7 @@ void reader_release(Reader *r) {
 
 float reader_buffered_frac(Reader *r) {
     if (!r || r->total == 0) return 0.0f;
+    if (r->local_file) return 1.0f;
     rs_lock(&r->sync);
     int64_t c = r->last_req;
     uint64_t end = (uint64_t)c * CHUNK;

@@ -1,0 +1,3 @@
+VitaNuvio uses the Mozilla CA certificate store converted to PEM by the curl project.
+The bundle is available from https://curl.se/ca/cacert.pem and is distributed under the
+Mozilla Public License 2.0. See https://www.mozilla.org/MPL/2.0/.

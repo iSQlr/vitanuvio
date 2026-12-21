@@ -150,6 +150,76 @@ void format_time(char *out, size_t n, uint64_t ms) {
     else snprintf(out, n, "%u:%02u", m, sec);
 }
 
+/* Timezone handling */
+TimeZone tz_from_string(const char *s) {
+    if (!s) return TZ_SAST;  /* Default to SAST for South Africa */
+    if (!strcmp(s, "utc")) return TZ_UTC;
+    if (!strcmp(s, "sast")) return TZ_SAST;
+    if (!strcmp(s, "local")) return TZ_LOCAL;
+    return TZ_SAST;
+}
+
+const char *tz_name(TimeZone tz) {
+    switch (tz) {
+        case TZ_UTC: return "UTC";
+        case TZ_SAST: return "SAST";
+        case TZ_LOCAL: return "Local";
+    }
+    return "SAST";
+}
+
+/* SAST is UTC+2 year-round (no DST) */
+static int tz_offset_sec(TimeZone tz) {
+    switch (tz) {
+        case TZ_UTC: return 0;
+        case TZ_SAST: return 2 * 3600;
+        case TZ_LOCAL: {
+            time_t now = time(NULL);
+            struct tm local_tm, gmt_tm;
+            localtime_r(&now, &local_tm);
+            gmtime_r(&now, &gmt_tm);
+            time_t local_secs = mktime(&local_tm);
+            time_t gmt_secs = mktime(&gmt_tm);
+            return (int)(local_secs - gmt_secs);
+        }
+    }
+    return 2 * 3600;
+}
+
+uint64_t tz_convert(uint64_t utc_ms, TimeZone tz) {
+    int offset = tz_offset_sec(tz);
+    if (offset >= 0) return utc_ms + (uint64_t)offset * 1000;
+    return utc_ms - (uint64_t)(-offset) * 1000;
+}
+
+void format_time_tz(char *out, size_t n, uint64_t utc_ms, TimeZone tz, int show_zone) {
+    uint64_t local_ms = tz_convert(utc_ms, tz);
+    time_t t = (time_t)(local_ms / 1000);
+    struct tm tm;
+#ifdef __vita__
+    gmtime_r(&t, &tm);  /* We already applied offset */
+#else
+    gmtime_r(&t, &tm);
+#endif
+    char zone_suffix[8] = "";
+    if (show_zone) {
+        snprintf(zone_suffix, sizeof zone_suffix, " %s", tz_name(tz));
+    }
+    snprintf(out, n, "%02d:%02d%s", tm.tm_hour, tm.tm_min, zone_suffix);
+}
+
+void format_date_tz(char *out, size_t n, uint64_t utc_ms, TimeZone tz) {
+    uint64_t local_ms = tz_convert(utc_ms, tz);
+    time_t t = (time_t)(local_ms / 1000);
+    struct tm tm;
+#ifdef __vita__
+    gmtime_r(&t, &tm);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    snprintf(out, n, "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+}
+
 char *file_read_all(const char *path, size_t *len_out) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -187,3 +257,40 @@ void ensure_dir(const char *path) {
     mkdir(path, 0777);
 #endif
 }
+
+#ifdef DATA_DIR
+static uint64_t g_plog_t0;
+
+void vn_plog_reset(void) {
+    ensure_dir(DATA_DIR);
+    /* Vita rename does not replace an existing destination. Keep the last
+     * three attempts so opening a different source preserves diagnostics. */
+    const char *logs[] = { DATA_DIR "/playback.log", DATA_DIR "/playback-1.log",
+                           DATA_DIR "/playback-2.log", DATA_DIR "/playback-3.log" };
+    for (int i = 3; i > 0; --i) {
+        FILE *old = fopen(logs[i - 1], "r");
+        if (!old) continue;
+        fclose(old);
+        remove(logs[i]);
+        if (rename(logs[i - 1], logs[i]) != 0) break;
+    }
+    FILE *f = fopen(DATA_DIR "/playback.log", "w");
+    if (f) fclose(f);
+    g_plog_t0 = now_ms();
+}
+
+void vn_plog(const char *fmt, ...) {
+    FILE *f = fopen(DATA_DIR "/playback.log", "a");
+    if (!f) return;
+    fprintf(f, "[%6.2f] ", (double)(now_ms() - g_plog_t0) / 1000.0);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+#else
+void vn_plog_reset(void) {}
+void vn_plog(const char *fmt, ...) { (void)fmt; }
+#endif
